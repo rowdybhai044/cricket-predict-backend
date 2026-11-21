@@ -1,0 +1,30 @@
+from rest_framework import serializers
+from .models import Match, Bet
+
+
+class MatchSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Match
+        fields = [
+            'id', 'title', 'league_name', 'game_type',
+            'team_a', 'team_a_code', 'team_b', 'team_b_code',
+            'option_a', 'option_b', 'odds_a', 'odds_b',
+            'start_time', 'bet_close_time', 'status', 'winner'
+        ]
+
+
+class PlaceBetSerializer(serializers.Serializer):
+    match_id = serializers.IntegerField()
+    chosen_option = serializers.ChoiceField(choices=['option_a', 'option_b'])
+    stake = serializers.DecimalField(max_digits=12, decimal_places=2)
+
+
+class BetSerializer(serializers.ModelSerializer):
+    match_title = serializers.CharField(source='match.title', read_only=True)
+
+    class Meta:
+        model = Bet
+        fields = [
+            'id', 'match', 'match_title', 'chosen_option',
+            'stake', 'odds', 'potential_payout', 'status', 'created_at'
+        ]
