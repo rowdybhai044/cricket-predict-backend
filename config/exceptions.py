@@ -1,27 +1,64 @@
 from rest_framework.views import exception_handler
+from rest_framework.exceptions import ErrorDetail
+
+
+def convert_errors(data):
+    """
+    Convert nested DRF errors into JSON-friendly values.
+    """
+    if isinstance(data, dict):
+        return {
+            key: convert_errors(value)
+            for key, value in data.items()
+        }
+
+    if isinstance(data, (list, tuple)):
+        return [convert_errors(item) for item in data]
+
+    if isinstance(data, ErrorDetail):
+        return str(data)
+
+    return data
+
+
+def get_first_error(data):
+    """
+    Extract the first meaningful error message.
+    """
+    if isinstance(data, dict):
+        for value in data.values():
+            message = get_first_error(value)
+            if message:
+                return message
+
+    elif isinstance(data, (list, tuple)):
+        for value in data:
+            message = get_first_error(value)
+            if message:
+                return message
+
+    elif isinstance(data, str):
+        return data
+
+    return None
 
 
 def custom_exception_handler(exc, context):
     response = exception_handler(exc, context)
 
-    if response is not None:
-        errors = response.data
-        message = "Validation error"
+    if response is None:
+        return None
 
-        # Extract first error message cleanly
-        if isinstance(errors, dict):
-            first_key = next(iter(errors), None)
-            if first_key:
-                first_error = errors[first_key]
-                if isinstance(first_error, list) and first_error:
-                    message = str(first_error[0])
-                elif isinstance(first_error, str):
-                    message = first_error
+    errors = convert_errors(response.data)
 
-        response.data = {
-            "success": False,
-            "message": message,
-            "errors": errors
+    message = get_first_error(errors) or "Something went wrong."
+
+    response.data = {
+        "success": False,
+        "message": message,
+        "errors": errors if isinstance(errors, dict) else {
+            "detail": errors
         }
+    }
 
     return response

@@ -2,6 +2,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.exceptions import ValidationError
 from rest_framework_simplejwt.tokens import RefreshToken
 from drf_spectacular.utils import extend_schema
 from django.contrib.auth import authenticate
@@ -10,7 +11,7 @@ from django.db import transaction
 from django.utils import timezone
 from datetime import timedelta
 
-from .models import User, OTP, PendingSignup 
+from .models import User, OTP, PendingSignup
 from .serializers import (
     SignUpSerializer,
     PasswordLoginSerializer,
@@ -40,8 +41,7 @@ class SignUpView(APIView):
     @extend_schema(request=SignUpSerializer, responses={200: dict})
     def post(self, request):
         serializer = SignUpSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer.is_valid(raise_exception=True)
 
         data = serializer.validated_data
         mobile = data['mobile']
@@ -81,8 +81,7 @@ class PasswordLoginView(APIView):
     @extend_schema(request=PasswordLoginSerializer, responses={200: dict})
     def post(self, request):
         serializer = PasswordLoginSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer.is_valid(raise_exception=True)
 
         mobile = serializer.validated_data['mobile']
         password = serializer.validated_data['password']
@@ -90,7 +89,7 @@ class PasswordLoginView(APIView):
         user = authenticate(request, username=mobile, password=password)
 
         if user is None:
-            return Response({'success': False, 'message': 'Invalid mobile number or password'}, status=400)
+            raise ValidationError({"detail": ["Invalid mobile number or password"]})
 
         tokens = get_tokens_for_user(user)
 
@@ -108,13 +107,12 @@ class SendOTPLoginView(APIView):
     @extend_schema(request=SendOTPLoginSerializer, responses={200: dict})
     def post(self, request):
         serializer = SendOTPLoginSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer.is_valid(raise_exception=True)
 
         mobile = serializer.validated_data['mobile']
 
         if not User.objects.filter(mobile=mobile).exists():
-            return Response({'success': False, 'message': 'Mobile number not registered'}, status=400)
+            raise ValidationError({"mobile": ["Mobile number not registered"]})
 
         otp_obj = OTP.generate_otp(mobile, purpose='login')
 
@@ -135,8 +133,7 @@ class VerifyOTPView(APIView):
     @extend_schema(request=VerifyOTPSerializer, responses={200: dict})
     def post(self, request):
         serializer = VerifyOTPSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer.is_valid(raise_exception=True)
 
         mobile = serializer.validated_data['mobile']
         otp = serializer.validated_data['otp']
@@ -148,7 +145,7 @@ class VerifyOTPView(APIView):
         elif action == 'login':
             purpose = 'login'
         else:
-            return Response({'success': False, 'message': 'Invalid action'}, status=400)
+            raise ValidationError({"action": ["Invalid action"]})
 
         # Fetch OTP with purpose
         try:
@@ -158,35 +155,29 @@ class VerifyOTPView(APIView):
                 is_verified=False
             ).latest('created_at')
         except OTP.DoesNotExist:
-            return Response({'success': False, 'message': 'OTP not found'}, status=400)
+            raise ValidationError({"otp": ["OTP not found"]})
 
-        if not otp_obj.is_valid() or otp_obj.otp != otp:
-            return Response({'success': False, 'message': 'Invalid or expired OTP'}, status=400)
+        if otp_obj.otp != otp:
+            raise ValidationError({"otp": ["Incorrect OTP"]})
+
+        if not otp_obj.is_valid():
+            raise ValidationError({"otp": ["OTP has expired. Please request a new one."]})
 
         # ===================== SIGNUP =====================
         if action in ['signup', 'register']:
             try:
                 pending = PendingSignup.objects.get(mobile=mobile)
             except PendingSignup.DoesNotExist:
-                return Response({
-                    'success': False,
-                    'message': 'Signup session expired. Please start registration again.'
-                }, status=400)
+                raise ValidationError({"detail": ["Signup session expired. Please start registration again."]})
 
             if pending.is_expired():
                 pending.delete()
-                return Response({
-                    'success': False,
-                    'message': 'Signup session expired. Please start registration again.'
-                }, status=400)
+                raise ValidationError({"detail": ["Signup session expired. Please start registration again."]})
 
             with transaction.atomic():
                 if User.objects.filter(mobile=mobile).exists():
                     pending.delete()
-                    return Response({
-                        'success': False,
-                        'message': 'Mobile number already registered.'
-                    }, status=400)
+                    raise ValidationError({"mobile": ["Mobile number already registered."]})
 
                 user = User(
                     mobile=mobile,
@@ -215,7 +206,7 @@ class VerifyOTPView(APIView):
             try:
                 user = User.objects.get(mobile=mobile)
             except User.DoesNotExist:
-                return Response({'success': False, 'message': 'User not found'}, status=400)
+                raise ValidationError({"mobile": ["User not found"]})
 
             otp_obj.is_verified = True
             otp_obj.save()
@@ -237,8 +228,7 @@ class ResendOTPView(APIView):
     @extend_schema(request=ResendOTPSerializer, responses={200: dict})
     def post(self, request):
         serializer = ResendOTPSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer.is_valid(raise_exception=True)
 
         mobile = serializer.validated_data['mobile']
         action = serializer.validated_data['action']
@@ -248,52 +238,37 @@ class ResendOTPView(APIView):
             try:
                 pending = PendingSignup.objects.get(mobile=mobile)
             except PendingSignup.DoesNotExist:
-                return Response({
-                    'success': False,
-                    'message': 'No active signup session found. Please start registration again.'
-                }, status=400)
+                raise ValidationError({"detail": ["No active signup session found. Please start registration again."]})
 
             if pending.is_expired():
                 pending.delete()
-                return Response({
-                    'success': False,
-                    'message': 'Signup session expired. Please start registration again.'
-                }, status=400)
+                raise ValidationError({"detail": ["Signup session expired. Please start registration again."]})
 
             purpose = 'signup'
 
         # ===== Login =====
         elif action == 'login':
             if not User.objects.filter(mobile=mobile).exists():
-                return Response({
-                    'success': False,
-                    'message': 'Mobile number not registered'
-                }, status=400)
-
+                raise ValidationError({"mobile": ["Mobile number not registered"]})
             purpose = 'login'
 
         # ===== Forgot Password =====
         elif action == 'forgot_password':
             if not User.objects.filter(mobile=mobile).exists():
-                return Response({
-                    'success': False,
-                    'message': 'Mobile number not registered'
-                }, status=400)
-
+                raise ValidationError({"mobile": ["Mobile number not registered"]})
             purpose = 'forgot_password'
 
         else:
-            return Response({'success': False, 'message': 'Invalid action'}, status=400)
+            raise ValidationError({"action": ["Invalid action"]})
 
         # Cooldown check (30 seconds)
         last_otp = OTP.objects.filter(mobile=mobile, purpose=purpose).order_by('-created_at').first()
         if last_otp:
             seconds_passed = (timezone.now() - last_otp.created_at).total_seconds()
             if seconds_passed < 30:
-                return Response({
-                    'success': False,
-                    'message': f'Please wait {int(30 - seconds_passed)} seconds before resending OTP.'
-                }, status=400)
+                raise ValidationError({
+                    "detail": [f"Please wait {int(30 - seconds_passed)} seconds before resending OTP."]
+                })
 
         # Generate new OTP
         otp_obj = OTP.generate_otp(mobile, purpose=purpose)
@@ -326,20 +301,22 @@ class ChangePasswordView(APIView):
     @extend_schema(request=ChangePasswordSerializer, responses={200: dict})
     def post(self, request):
         serializer = ChangePasswordSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=400)
+        serializer.is_valid(raise_exception=True)
 
         user = request.user
         old_password = serializer.validated_data['old_password']
         new_password = serializer.validated_data['new_password']
 
         if not user.check_password(old_password):
-            return Response({'success': False, 'message': 'Old password is incorrect'}, status=400)
+            raise ValidationError({"old_password": ["Old password is incorrect"]})
 
         user.set_password(new_password)
         user.save()
 
-        return Response({'success': True, 'message': 'Password changed successfully'})
+        return Response({
+            'success': True,
+            'message': 'Password changed successfully'
+        })
 
 
 class ForgotPasswordSendOTPView(APIView):
@@ -348,13 +325,12 @@ class ForgotPasswordSendOTPView(APIView):
     @extend_schema(request=ForgotPasswordSendOTPSerializer, responses={200: dict})
     def post(self, request):
         serializer = ForgotPasswordSendOTPSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=400)
+        serializer.is_valid(raise_exception=True)
 
         mobile = serializer.validated_data['mobile']
 
         if not User.objects.filter(mobile=mobile).exists():
-            return Response({'success': False, 'message': 'Mobile number not registered'}, status=400)
+            raise ValidationError({"mobile": ["Mobile number not registered"]})
 
         otp_obj = OTP.generate_otp(mobile, purpose='forgot_password')
 
@@ -375,8 +351,7 @@ class ForgotPasswordResetView(APIView):
     @extend_schema(request=ForgotPasswordResetSerializer, responses={200: dict})
     def post(self, request):
         serializer = ForgotPasswordResetSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=400)
+        serializer.is_valid(raise_exception=True)
 
         mobile = serializer.validated_data['mobile']
         otp = serializer.validated_data['otp']
@@ -389,27 +364,18 @@ class ForgotPasswordResetView(APIView):
                 is_verified=False
             ).latest('created_at')
         except OTP.DoesNotExist:
-            return Response({
-                'success': False,
-                'message': 'No OTP found for forgot password. Please request a new OTP.'
-            }, status=400)
+            raise ValidationError({"otp": ["No OTP found for forgot password. Please request a new OTP."]})
 
         if otp_obj.otp != otp:
-            return Response({
-                'success': False,
-                'message': 'Incorrect OTP'
-            }, status=400)
+            raise ValidationError({"otp": ["Incorrect OTP"]})
 
         if not otp_obj.is_valid():
-            return Response({
-                'success': False,
-                'message': 'OTP has expired. Please request a new one.'
-            }, status=400)
+            raise ValidationError({"otp": ["OTP has expired. Please request a new one."]})
 
         try:
             user = User.objects.get(mobile=mobile)
         except User.DoesNotExist:
-            return Response({'success': False, 'message': 'User not found'}, status=400)
+            raise ValidationError({"mobile": ["User not found"]})
 
         user.set_password(new_password)
         user.save()
@@ -417,4 +383,8 @@ class ForgotPasswordResetView(APIView):
         otp_obj.is_verified = True
         otp_obj.save()
 
-        return Response({'success': True, 'message': 'Password reset successfully'})
+        return Response({
+            'success': True,
+            'message': 'Password reset successfully'
+        })
+        

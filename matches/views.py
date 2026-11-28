@@ -2,6 +2,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.exceptions import ValidationError
 from django.db import transaction
 from drf_spectacular.utils import extend_schema
 from decimal import Decimal
@@ -39,35 +40,35 @@ class PlaceBetView(APIView):
     @extend_schema(request=PlaceBetSerializer, responses={200: dict})
     def post(self, request):
         serializer = PlaceBetSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer.is_valid(raise_exception=True)
 
         match_id = serializer.validated_data['match_id']
         chosen_option = serializer.validated_data['chosen_option']
         stake = serializer.validated_data['stake']
-
         user = request.user
 
-        # Validations
         if stake <= 0:
-            return Response({'success': False, 'message': 'Stake must be greater than 0'}, status=400)
+            raise ValidationError({"stake": ["Stake must be greater than 0"]})
 
         if user.wallet_balance < stake:
-            return Response({'success': False, 'message': 'Insufficient wallet balance'}, status=400)
+            raise ValidationError({"detail": ["Insufficient wallet balance"]})
 
         try:
             match = Match.objects.get(id=match_id)
         except Match.DoesNotExist:
-            return Response({'success': False, 'message': 'Match not found'}, status=404)
+            raise ValidationError({"match_id": ["Match not found"]})
 
         if match.status not in ['upcoming', 'live']:
-            return Response({'success': False, 'message': 'Betting is closed for this match'}, status=400)
+            raise ValidationError({"detail": ["Betting is closed for this match"]})
 
-        # Get correct odds
+        # Check bet close time
+        from django.utils import timezone
+        if match.bet_close_time and timezone.now() > match.bet_close_time:
+            raise ValidationError({"detail": ["Betting time is over for this match"]})
+
         odds = match.odds_a if chosen_option == 'option_a' else match.odds_b
         potential_payout = stake * odds
 
-        # Place bet + deduct money (atomic)
         with transaction.atomic():
             user.wallet_balance -= stake
             user.save(update_fields=['wallet_balance'])
@@ -94,7 +95,7 @@ class PlaceBetView(APIView):
             'success': True,
             'message': 'Bet placed successfully',
             'bet': BetSerializer(bet).data,
-            'new_balance': user.wallet_balance
+            'new_balance': str(user.wallet_balance)
         }, status=status.HTTP_201_CREATED)
 
 

@@ -3,6 +3,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.exceptions import ValidationError
 from django.conf import settings
 from drf_spectacular.utils import extend_schema
 
@@ -14,7 +15,6 @@ from .serializers import (
     WithdrawalRequestSerializer,
     CreateWithdrawalSerializer
 )
-from wallet.models import Transaction
 
 
 class ActiveQRView(APIView):
@@ -24,10 +24,7 @@ class ActiveQRView(APIView):
     def get(self, request):
         qr = PaymentQR.objects.filter(is_active=True).first()
         if not qr:
-            return Response({
-                'success': False,
-                'message': 'No active QR code available'
-            }, status=404)
+            raise ValidationError({"detail": ["No active QR code available"]})
 
         serializer = PaymentQRSerializer(qr, context={'request': request})
         return Response({
@@ -43,25 +40,19 @@ class CreateDepositView(APIView):
     @extend_schema(request=CreateDepositSerializer, responses={201: dict})
     def post(self, request):
         serializer = CreateDepositSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=400)
+        serializer.is_valid(raise_exception=True)
 
         amount = serializer.validated_data['amount']
         utr = serializer.validated_data['utr']
         screenshot = serializer.validated_data.get('screenshot')
 
         if amount < settings.MIN_DEPOSIT_AMOUNT:
-            return Response({
-                'success': False,
-                'message': f'Minimum deposit amount is ₹{settings.MIN_DEPOSIT_AMOUNT}'
-            }, status=400)
+            raise ValidationError({
+                "amount": [f"Minimum deposit amount is ₹{settings.MIN_DEPOSIT_AMOUNT}"]
+            })
 
-        # Check duplicate UTR
         if DepositRequest.objects.filter(utr=utr).exists():
-            return Response({
-                'success': False,
-                'message': 'This UTR has already been used'
-            }, status=400)
+            raise ValidationError({"utr": ["This UTR has already been used"]})
 
         deposit = DepositRequest.objects.create(
             user=request.user,
@@ -74,7 +65,7 @@ class CreateDepositView(APIView):
             'success': True,
             'message': 'Deposit request submitted successfully. Waiting for admin approval.',
             'deposit': DepositRequestSerializer(deposit).data
-        }, status=201)
+        }, status=status.HTTP_201_CREATED)
 
 
 class MyDepositsView(APIView):
@@ -95,8 +86,7 @@ class CreateWithdrawalView(APIView):
     @extend_schema(request=CreateWithdrawalSerializer, responses={201: dict})
     def post(self, request):
         serializer = CreateWithdrawalSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=400)
+        serializer.is_valid(raise_exception=True)
 
         data = serializer.validated_data
         amount = data['amount']
@@ -104,33 +94,24 @@ class CreateWithdrawalView(APIView):
         user = request.user
 
         if amount < settings.MIN_WITHDRAWAL_AMOUNT:
-            return Response({
-                'success': False,
-                'message': f'Minimum withdrawal amount is ₹{settings.MIN_WITHDRAWAL_AMOUNT}'
-            }, status=400)
+            raise ValidationError({
+                "amount": [f"Minimum withdrawal amount is ₹{settings.MIN_WITHDRAWAL_AMOUNT}"]
+            })
 
         if user.wallet_balance < amount:
-            return Response({
-                'success': False,
-                'message': 'Insufficient wallet balance'
-            }, status=400)
+            raise ValidationError({"detail": ["Insufficient wallet balance"]})
 
-        # Only one pending withdrawal allowed
         if WithdrawalRequest.objects.filter(user=user, status='pending').exists():
-            return Response({
-                'success': False,
-                'message': 'You already have a pending withdrawal request'
-            }, status=400)
+            raise ValidationError({"detail": ["You already have a pending withdrawal request"]})
 
-        # Validate method fields
         if method == 'upi':
             if not data.get('upi_id'):
-                return Response({'success': False, 'message': 'UPI ID is required'}, status=400)
-        else:  # bank
-            required = ['bank_name', 'account_number', 'ifsc_code', 'account_holder_name']
-            for field in required:
+                raise ValidationError({"upi_id": ["UPI ID is required"]})
+        else:
+            required_fields = ['bank_name', 'account_number', 'ifsc_code', 'account_holder_name']
+            for field in required_fields:
                 if not data.get(field):
-                    return Response({'success': False, 'message': f'{field} is required'}, status=400)
+                    raise ValidationError({field: [f"{field.replace('_', ' ').title()} is required"]})
 
         withdrawal = WithdrawalRequest.objects.create(
             user=user,
@@ -147,7 +128,7 @@ class CreateWithdrawalView(APIView):
             'success': True,
             'message': 'Withdrawal request submitted successfully',
             'withdrawal': WithdrawalRequestSerializer(withdrawal).data
-        }, status=201)
+        }, status=status.HTTP_201_CREATED)
 
 
 class MyWithdrawalsView(APIView):
