@@ -5,10 +5,10 @@ from decimal import Decimal
 
 class Match(models.Model):
     STATUS_CHOICES = (
-        ('upcoming', 'Upcoming'),
-        ('live', 'Live'),
-        ('completed', 'Completed'),
-        ('cancelled', 'Cancelled'),
+        ('LIVE', 'Live'),
+        ('BET_CLOSED', 'Bet Closed'),
+        ('COMPLETED', 'Completed'),
+        ('CANCELLED', 'Cancelled'),
     )
 
     GAME_TYPE_CHOICES = (
@@ -20,13 +20,13 @@ class Match(models.Model):
     )
 
     title = models.CharField(max_length=255, help_text="e.g. India vs Australia")
-    league_name = models.CharField(max_length=100, blank=True, help_text="e.g. IPL, World Cup, Asia Cup")
+    league_name = models.CharField(max_length=100, blank=True, help_text="e.g. IPL, World Cup")
     game_type = models.CharField(max_length=20, choices=GAME_TYPE_CHOICES, default='T20')
 
     team_a = models.CharField(max_length=100)
-    team_a_code = models.CharField(max_length=10, blank=True, help_text="e.g. RCB, CSK, MI, IND")
+    team_a_code = models.CharField(max_length=10, blank=True, help_text="e.g. IND, RCB")
     team_b = models.CharField(max_length=100)
-    team_b_code = models.CharField(max_length=10, blank=True, help_text="e.g. RCB, CSK, MI, AUS")
+    team_b_code = models.CharField(max_length=10, blank=True, help_text="e.g. AUS, CSK")
 
     option_a = models.CharField(max_length=100, help_text="Toss option A")
     option_b = models.CharField(max_length=100, help_text="Toss option B")
@@ -35,9 +35,9 @@ class Match(models.Model):
     odds_b = models.DecimalField(max_digits=5, decimal_places=2, default=1.90)
 
     start_time = models.DateTimeField()
-    bet_close_time = models.DateTimeField(null=True, blank=True, help_text="Auto set to 5 mins before start_time")
+    bet_close_time = models.DateTimeField(null=True, blank=True)
 
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='upcoming')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='LIVE')
 
     winner = models.CharField(
         max_length=10,
@@ -62,12 +62,37 @@ class Match(models.Model):
         return self.title
 
     def save(self, *args, **kwargs):
-        # Automatically set bet_close_time = 5 minutes before start_time
-        if self.start_time:
-            from datetime import timedelta
-            self.bet_close_time = self.start_time - timedelta(minutes=5)
+        # If winner is set → force COMPLETED
+        if self.winner:
+            self.status = 'COMPLETED'
+
         super().save(*args, **kwargs)
 
+    def update_status_based_on_time(self):
+        """
+        Automatically update status based on current time.
+        Call this before returning match data.
+        """
+        from django.utils import timezone
+        now = timezone.now()
+
+        # Don't change if already Completed or Cancelled
+        if self.status in ['COMPLETED', 'CANCELLED']:
+            return False
+
+        if self.bet_close_time and now >= self.bet_close_time:
+            if self.status != 'BET_CLOSED':
+                self.status = 'BET_CLOSED'
+                self.save(update_fields=['status', 'updated_at'])
+                return True
+        else:
+            if self.status != 'LIVE':
+                self.status = 'LIVE'
+                self.save(update_fields=['status', 'updated_at'])
+                return True
+
+        return False
+        
 
 class Bet(models.Model):
     STATUS_CHOICES = (

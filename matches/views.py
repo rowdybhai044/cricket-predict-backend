@@ -1,3 +1,4 @@
+from re import match
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -11,6 +12,8 @@ from .models import Match, Bet
 from .serializers import MatchSerializer, PlaceBetSerializer, BetSerializer
 from wallet.models import Transaction
 
+from .permissions import IsAdminUser
+from .serializers import AdminMatchSerializer, AdminCreateMatchSerializer
 
 class MatchListView(APIView):
     permission_classes = [IsAuthenticated]
@@ -21,11 +24,16 @@ class MatchListView(APIView):
 
         matches = Match.objects.all().order_by('start_time')
 
-        if status_filter in ['upcoming', 'live', 'completed', 'cancelled']:
+        # Auto-update status based on time for each match
+        for match in matches:
+            match.update_status_based_on_time()
+
+        # Apply filter after updating
+        if status_filter in ['LIVE', 'BET_CLOSED', 'COMPLETED', 'CANCELLED']:
             matches = matches.filter(status=status_filter)
         else:
-            # Default: show only upcoming + live
-            matches = matches.filter(status__in=['upcoming', 'live'])
+            # Default: show LIVE + BET_CLOSED
+            matches = matches.filter(status__in=['LIVE', 'BET_CLOSED'])
 
         serializer = MatchSerializer(matches, many=True)
         return Response({
@@ -58,10 +66,12 @@ class PlaceBetView(APIView):
         except Match.DoesNotExist:
             raise ValidationError({"match_id": ["Match not found"]})
 
-        if match.status not in ['upcoming', 'live']:
+        # Update status based on time first
+        match.update_status_based_on_time()
+
+        if match.status != 'LIVE':
             raise ValidationError({"detail": ["Betting is closed for this match"]})
 
-        # Check bet close time
         from django.utils import timezone
         if match.bet_close_time and timezone.now() > match.bet_close_time:
             raise ValidationError({"detail": ["Betting time is over for this match"]})
@@ -109,4 +119,96 @@ class MyBetsView(APIView):
         return Response({
             'success': True,
             'bets': serializer.data
+        })
+
+
+class AdminMatchListCreateView(APIView):
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(
+        responses={200: AdminMatchSerializer(many=True)},
+        description="List all matches (Admin only)"
+    )
+    def get(self, request):
+        matches = Match.objects.all().order_by('-start_time')
+        for match in matches:
+            match.update_status_based_on_time()
+        serializer = AdminMatchSerializer(matches, many=True)
+        return Response({
+            'success': True,
+            'matches': serializer.data
+        })
+
+    @extend_schema(
+        request=AdminCreateMatchSerializer,
+        responses={201: AdminMatchSerializer},
+        description="Create a new match (Admin only)"
+    )
+    def post(self, request):
+        serializer = AdminCreateMatchSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        match = serializer.save(
+            created_by=request.user,
+            status='LIVE'
+        )
+
+        return Response({
+            'success': True,
+            'message': 'Match created successfully',
+            'match': AdminMatchSerializer(match).data
+        }, status=status.HTTP_201_CREATED)
+
+
+class AdminMatchDetailView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get_object(self, pk):
+        try:
+            return Match.objects.get(pk=pk)
+        except Match.DoesNotExist:
+            raise ValidationError({"detail": ["Match not found"]})
+
+    @extend_schema(
+        responses={200: AdminMatchSerializer},
+        description="Get single match details (Admin only)"
+    )
+    def get(self, request, pk):
+        match = self.get_object(pk)
+        match.update_status_based_on_time()
+        serializer = AdminMatchSerializer(match)
+        return Response({
+            'success': True,
+            'match': serializer.data
+        })
+
+    @extend_schema(
+        request=AdminCreateMatchSerializer,
+        responses={200: AdminMatchSerializer},
+        description="Update a match (Admin only)"
+    )
+    def put(self, request, pk):
+        match = self.get_object(pk)
+        serializer = AdminCreateMatchSerializer(match, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        match.refresh_from_db()
+
+        return Response({
+            'success': True,
+            'message': 'Match updated successfully',
+            'match': AdminMatchSerializer(match).data
+        })
+
+    @extend_schema(
+        responses={200: dict},
+        description="Delete a match (Admin only)"
+    )
+    def delete(self, request, pk):
+        match = self.get_object(pk)
+        match.delete()
+        return Response({
+            'success': True,
+            'message': 'Match deleted successfully'
         })

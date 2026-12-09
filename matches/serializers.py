@@ -28,3 +28,26 @@ class BetSerializer(serializers.ModelSerializer):
             'id', 'match', 'match_title', 'chosen_option',
             'stake', 'odds', 'potential_payout', 'status', 'created_at'
         ]
+
+
+class AdminMatchSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Match
+        fields = [
+            'id', 'title', 'league_name', 'game_type',
+            'team_a', 'team_a_code', 'team_b', 'team_b_code',
+            'option_a', 'option_b', 'odds_a', 'odds_b',
+            'start_time', 'bet_close_time', 'status', 'winner'
+        ]
+        read_only_fields = ['id', 'status']
+
+
+class AdminCreateMatchSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Match
+        fields = [
+            'title', 'league_name', 'game_type',
+            'team_a', 'team_a_code', 'team_b', 'team_b_code',
+            'option_a', 'option_b', 'odds_a', 'odds_b',
+            'start_time', 'bet_close_time'
+        ]
