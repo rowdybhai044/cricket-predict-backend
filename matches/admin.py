@@ -14,7 +14,7 @@ class MatchAdmin(admin.ModelAdmin):
     )
     list_filter = ('status', 'game_type', 'league_name')
     search_fields = ('title', 'team_a', 'team_b', 'league_name', 'team_a_code', 'team_b_code')
-    readonly_fields = ('bet_close_time', 'created_at', 'updated_at')
+    readonly_fields = ('created_at', 'updated_at')
     actions = ['set_status_live', 'set_status_completed']
 
     fieldsets = (
@@ -38,7 +38,7 @@ class MatchAdmin(admin.ModelAdmin):
         }),
         ('Result', {
             'fields': ('winner',),
-            'description': 'Select winner and set status to Completed to auto-settle all bets.'
+            'description': 'Select winner to automatically settle all bets and mark as COMPLETED.'
         }),
         ('Meta', {
             'fields': ('created_by', 'created_at', 'updated_at'),
@@ -51,8 +51,8 @@ class MatchAdmin(admin.ModelAdmin):
             obj.created_by = request.user
         super().save_model(request, obj, form, change)
 
-        # Auto settle bets
-        if obj.winner and obj.status == 'completed':
+        # Auto settle bets if winner is set
+        if obj.winner and obj.status == 'COMPLETED':
             self.settle_bets(request, obj)
 
     def settle_bets(self, request, match):

@@ -229,3 +229,67 @@ class AdminMatchDetailView(APIView):
             'success': True,
             'message': 'Match deleted successfully'
         })
+
+
+class AdminMatchListView(APIView):
+    """
+    Admin only - Get matches with status filter
+    Example: /api/matches/admin/list/?status=LIVE
+    """
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(
+        parameters=[
+            {
+                "name": "status",
+                "required": False,
+                "in": "query",
+                "description": "Filter by status: LIVE, BET_CLOSED, COMPLETED, CANCELLED",
+                "schema": {"type": "string"}
+            }
+        ],
+        responses={200: AdminMatchSerializer(many=True)}
+    )
+    def get(self, request):
+        status_filter = request.query_params.get('status', None)
+
+        matches = Match.objects.all().order_by('-start_time')
+
+        # Auto update status based on time
+        for match in matches:
+            match.update_status_based_on_time()
+
+        if status_filter in ['LIVE', 'BET_CLOSED', 'COMPLETED', 'CANCELLED']:
+            matches = matches.filter(status=status_filter)
+
+        serializer = AdminMatchSerializer(matches, many=True)
+        return Response({
+            'success': True,
+            'matches': serializer.data
+        })
+
+
+class UserLiveMatchesView(APIView):
+    """
+    User only - Returns only LIVE matches
+    """
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses={200: MatchSerializer(many=True)})
+    def get(self, request):
+        matches = Match.objects.all().order_by('start_time')
+
+        # Auto update status
+        for match in matches:
+            match.update_status_based_on_time()
+
+        # Only LIVE matches
+        matches = matches.filter(status='LIVE')
+
+        serializer = MatchSerializer(matches, many=True)
+        return Response({
+            'success': True,
+            'matches': serializer.data
+        })
+
+

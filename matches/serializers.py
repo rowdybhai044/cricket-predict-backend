@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from rest_framework.exceptions import ValidationError
 from .models import Match, Bet
 
 
@@ -51,3 +52,15 @@ class AdminCreateMatchSerializer(serializers.ModelSerializer):
             'option_a', 'option_b', 'odds_a', 'odds_b',
             'start_time', 'bet_close_time'
         ]
+
+    def validate(self, data):
+        start_time = data.get('start_time')
+        bet_close_time = data.get('bet_close_time')
+
+        if start_time and bet_close_time:
+            if bet_close_time >= start_time:
+                raise ValidationError({
+                    "bet_close_time": ["Bet close time must be before start time."]
+                })
+
+        return data
