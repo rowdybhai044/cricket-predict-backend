@@ -16,9 +16,26 @@ class TransactionSerializer(serializers.ModelSerializer):
 class TransactionHistoryView(APIView):
     permission_classes = [IsAuthenticated]
 
-    @extend_schema(responses={200: TransactionSerializer(many=True)})
+    @extend_schema(
+        parameters=[
+            {
+                "name": "type",
+                "required": False,
+                "in": "query",
+                "description": "Filter by transaction type (deposit, withdrawal, bet_placed, bet_won, bet_lost, bet_refund, adjustment)",
+                "schema": {"type": "string"}
+            }
+        ],
+        responses={200: TransactionSerializer(many=True)}
+    )
     def get(self, request):
+        type_filter = request.query_params.get('type', None)
+
         transactions = Transaction.objects.filter(user=request.user)
+
+        if type_filter in ['deposit', 'withdrawal', 'bet_placed', 'bet_won', 'bet_lost', 'bet_refund', 'adjustment']:
+            transactions = transactions.filter(type=type_filter)
+
         serializer = TransactionSerializer(transactions, many=True)
         return Response({
             'success': True,

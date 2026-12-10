@@ -112,9 +112,26 @@ class PlaceBetView(APIView):
 class MyBetsView(APIView):
     permission_classes = [IsAuthenticated]
 
-    @extend_schema(responses={200: BetSerializer(many=True)})
+    @extend_schema(
+        parameters=[
+            {
+                "name": "status",
+                "required": False,
+                "in": "query",
+                "description": "Filter by bet status (pending, won, lost, cancelled, refunded)",
+                "schema": {"type": "string"}
+            }
+        ],
+        responses={200: BetSerializer(many=True)}
+    )
     def get(self, request):
+        status_filter = request.query_params.get('status', None)
+
         bets = Bet.objects.filter(user=request.user).select_related('match')
+
+        if status_filter in ['pending', 'won', 'lost', 'cancelled', 'refunded']:
+            bets = bets.filter(status=status_filter)
+
         serializer = BetSerializer(bets, many=True)
         return Response({
             'success': True,
