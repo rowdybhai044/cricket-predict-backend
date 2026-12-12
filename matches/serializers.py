@@ -20,14 +20,33 @@ class PlaceBetSerializer(serializers.Serializer):
     stake = serializers.DecimalField(max_digits=12, decimal_places=2)
 
 
+class SimpleMatchSerializer(serializers.ModelSerializer):
+    """Lightweight match details for My Bets"""
+    class Meta:
+        model = Match
+        fields = [
+            'id', 'title', 'league_name', 'game_type',
+            'team_a', 'team_a_code', 'team_b', 'team_b_code',
+            'option_a', 'option_b',
+            'start_time', 'bet_close_time', 'status', 'winner'
+        ]
+
+
 class BetSerializer(serializers.ModelSerializer):
-    match_title = serializers.CharField(source='match.title', read_only=True)
+    match = SimpleMatchSerializer(read_only=True)
 
     class Meta:
         model = Bet
         fields = [
-            'id', 'match', 'match_title', 'chosen_option',
-            'stake', 'odds', 'potential_payout', 'status', 'created_at'
+            'id',
+            'match',                 # ← Full match object
+            'chosen_option',
+            'stake',
+            'odds',
+            'potential_payout',
+            'status',
+            'created_at',
+            'settled_at'
         ]
 
 
