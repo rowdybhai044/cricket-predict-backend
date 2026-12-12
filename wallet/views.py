@@ -1,13 +1,21 @@
+import uuid
+
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
+from rest_framework import serializers
 from drf_spectacular.utils import extend_schema
+from django.db import transaction as db_transaction
 from collections import defaultdict
+from decimal import Decimal
 
 from .models import Transaction
 from payments.models import DepositRequest, WithdrawalRequest
 from matches.models import Bet
+from matches.permissions import IsAdminUser
+from users.models import User
 
 
 class StandardResultsSetPagination(PageNumberPagination):
@@ -15,6 +23,97 @@ class StandardResultsSetPagination(PageNumberPagination):
     page_size_query_param = 'page_size'
     max_page_size = 100
 
+
+# ==================== SERIALIZER ====================
+
+class AdminWalletAdjustmentSerializer(serializers.Serializer):
+    user_id = serializers.IntegerField()
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2)
+    direction = serializers.ChoiceField(choices=['credit', 'debit'])
+    description = serializers.CharField(
+        max_length=255,
+        required=False,
+        allow_blank=True
+    )
+
+    def validate_amount(self, value):
+        if value <= 0:
+            raise serializers.ValidationError(
+                "Amount must be greater than zero."
+            )
+        return value
+
+
+class AdminWalletAdjustmentView(APIView):
+    permission_classes = [IsAuthenticated, IsAdminUser]
+
+    @extend_schema(
+        request=AdminWalletAdjustmentSerializer,
+        responses={200: dict}
+    )
+    def post(self, request):
+        serializer = AdminWalletAdjustmentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user_id = serializer.validated_data['user_id']
+        amount = serializer.validated_data['amount']
+        direction = serializer.validated_data['direction']
+
+        description = (
+            serializer.validated_data.get('description')
+            or f"Manual wallet {direction} by admin"
+        )
+
+        with db_transaction.atomic():
+
+            try:
+                user = User.objects.select_for_update().get(id=user_id)
+            except User.DoesNotExist:
+                raise ValidationError({
+                    "user_id": ["User not found."]
+                })
+
+            if direction == 'credit':
+                user.wallet_balance += amount
+
+            else:
+                if user.wallet_balance < amount:
+                    raise ValidationError({
+                        "amount": ["Insufficient wallet balance."]
+                    })
+
+                user.wallet_balance -= amount
+
+            user.save(update_fields=['wallet_balance'])
+
+            txn = Transaction.objects.create(
+                user=user,
+                type='adjustment',
+                direction=direction,
+                amount=amount,
+                balance_after=user.wallet_balance,
+                reference=f"ADMIN-ADJ-{uuid.uuid4().hex[:12].upper()}",
+                description=description
+            )
+
+        return Response({
+            "success": True,
+            "message": f"Wallet {direction}ed successfully",
+            "wallet_balance": str(user.wallet_balance),
+            "transaction": {
+                "id": txn.id,
+                "type": txn.type,
+                "direction": txn.direction,
+                "amount": str(txn.amount),
+                "balance_after": str(txn.balance_after),
+                "reference": txn.reference,
+                "description": txn.description,
+                "created_at": txn.created_at,
+            }
+        })
+      
+
+# ==================== USER ACTIVITY API ====================
 
 class TransactionHistoryView(APIView):
     permission_classes = [IsAuthenticated]
@@ -26,7 +125,7 @@ class TransactionHistoryView(APIView):
                 "name": "type",
                 "required": False,
                 "in": "query",
-                "description": "Filter by type: deposit, withdrawal, bet_placed, bet_won, bet_lost, bet_refund",
+                "description": "Filter by type: deposit, withdrawal, bet_placed, bet_won, bet_lost, bet_refund, adjustment",
                 "schema": {"type": "string"}
             }
         ]
@@ -37,11 +136,8 @@ class TransactionHistoryView(APIView):
 
         activities = []
 
-        # =====================================================
-        # 1. DEPOSITS (unchanged)
-        # =====================================================
+        # ========== 1. DEPOSITS ==========
         deposits = DepositRequest.objects.filter(user=user).order_by('-created_at')
-
         for dep in deposits:
             activities.append({
                 "id": f"deposit_{dep.id}",
@@ -55,16 +151,13 @@ class TransactionHistoryView(APIView):
                 "admin_note": dep.admin_note or "",
                 "created_at": dep.created_at,
                 "processed_at": dep.processed_at,
+                "direction": "credit" if dep.status == "approved" else None,
             })
 
-        # =====================================================
-        # 2. WITHDRAWALS (unchanged)
-        # =====================================================
+        # ========== 2. WITHDRAWALS ==========
         withdrawals = WithdrawalRequest.objects.filter(user=user).order_by('-created_at')
-
         for wd in withdrawals:
             status = "approved" if wd.status == "paid" else wd.status
-
             account_number = wd.account_number
             if account_number and len(account_number) > 4:
                 account_number = "*" * (len(account_number) - 4) + account_number[-4:]
@@ -86,26 +179,21 @@ class TransactionHistoryView(APIView):
                 "admin_note": wd.admin_note or "",
                 "created_at": wd.created_at,
                 "processed_at": wd.processed_at,
+                "direction": "debit" if status == "approved" else None,
             })
 
-        # =====================================================
-        # 3. BET ACTIVITIES (ONE per bet)
-        # =====================================================
+        # ========== 3. BET ACTIVITIES (ONE per bet) ==========
         bet_types = ['bet_placed', 'bet_won', 'bet_lost', 'bet_refund']
-
-        # Get all bet-related transactions for this user
         bet_transactions = Transaction.objects.filter(
             user=user,
             type__in=bet_types
-        ).order_by('created_at')  # oldest first so we can pick placement time
+        ).order_by('created_at')
 
-        # Group transactions by bet_id (reference)
         bet_txn_map = defaultdict(list)
         for txn in bet_transactions:
             if txn.reference and txn.reference.isdigit():
                 bet_txn_map[int(txn.reference)].append(txn)
 
-        # Fetch all related bets in one query
         bet_ids = list(bet_txn_map.keys())
         bets = Bet.objects.filter(id__in=bet_ids).select_related('match')
         bets_map = {bet.id: bet for bet in bets}
@@ -115,33 +203,30 @@ class TransactionHistoryView(APIView):
             if not bet:
                 continue
 
-            # Find the original placement transaction
-            placement_txn = next((t for t in txns if t.type == 'bet_placed'), None)
-            if not placement_txn:
-                # Fallback: use the earliest transaction
-                placement_txn = txns[0]
+            placement_txn = next((t for t in txns if t.type == 'bet_placed'), None) or txns[0]
 
-            # Decide final type & status based on current Bet status
             if bet.status == 'pending':
                 final_type = 'bet_placed'
                 final_status = 'pending'
                 description = placement_txn.description or f"Bet placed on {bet.match.title}"
                 amount = str(placement_txn.amount)
                 balance_after = str(placement_txn.balance_after)
+                direction = "debit"
             elif bet.status == 'won':
                 final_type = 'bet_won'
                 final_status = 'completed'
-                # Prefer the settlement transaction for amount & balance
                 win_txn = next((t for t in txns if t.type == 'bet_won'), None)
                 amount = str(win_txn.amount) if win_txn else str(bet.potential_payout)
                 balance_after = str(win_txn.balance_after) if win_txn else None
                 description = f"Won bet on {bet.match.title}"
+                direction = "credit"
             elif bet.status == 'lost':
                 final_type = 'bet_lost'
                 final_status = 'completed'
                 amount = str(placement_txn.amount)
                 balance_after = str(placement_txn.balance_after)
                 description = f"Lost bet on {bet.match.title}"
+                direction = "debit"
             elif bet.status in ['refunded', 'cancelled']:
                 final_type = 'bet_refund'
                 final_status = 'completed'
@@ -149,24 +234,25 @@ class TransactionHistoryView(APIView):
                 amount = str(refund_txn.amount) if refund_txn else str(bet.stake)
                 balance_after = str(refund_txn.balance_after) if refund_txn else None
                 description = f"Bet refunded on {bet.match.title}"
+                direction = "credit"
             else:
                 continue
 
-            # Selected team name
             selected_team = (
                 bet.match.option_a if bet.chosen_option == 'option_a'
                 else bet.match.option_b
             )
 
             activities.append({
-                "id": f"transaction_{placement_txn.id}",  # stable ID from placement
+                "id": f"transaction_{placement_txn.id}",
                 "type": final_type,
                 "amount": amount,
                 "status": final_status,
                 "balance_after": balance_after,
                 "reference": str(bet.id),
                 "description": description,
-                "created_at": placement_txn.created_at,  # original placement time
+                "created_at": placement_txn.created_at,
+                "direction": direction,
                 "bet": {
                     "id": bet.id,
                     "chosen_option": bet.chosen_option,
@@ -188,13 +274,28 @@ class TransactionHistoryView(APIView):
                 }
             })
 
-        # =====================================================
-        # FILTER + SORT + PAGINATE
-        # =====================================================
+        # ========== 4. ADJUSTMENTS (Manual Admin Credit / Debit) ==========
+        adjustments = Transaction.objects.filter(
+            user=user, type='adjustment'
+        ).order_by('-created_at')
+
+        for txn in adjustments:
+            activities.append({
+                "id": f"transaction_{txn.id}",
+                "type": "adjustment",
+                "amount": str(txn.amount),
+                "status": "completed",
+                "balance_after": str(txn.balance_after),
+                "reference": txn.reference,
+                "description": txn.description,
+                "created_at": txn.created_at,
+                "direction": txn.direction,         # ← Now comes from database
+            })
+
+        # ========== FILTER + SORT + PAGINATE ==========
         if type_filter:
             activities = [a for a in activities if a['type'] == type_filter]
 
-        # Sort by original activity time (newest first)
         activities.sort(key=lambda x: x['created_at'], reverse=True)
 
         paginator = self.pagination_class()
