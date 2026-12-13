@@ -1,10 +1,13 @@
 from django.db import models
 from django.conf import settings
+from django.utils import timezone
+from datetime import timedelta
 from decimal import Decimal
 
 
 class Match(models.Model):
     STATUS_CHOICES = (
+        ('UPCOMING', 'Upcoming'),
         ('LIVE', 'Live'),
         ('BET_CLOSED', 'Bet Closed'),
         ('COMPLETED', 'Completed'),
@@ -31,13 +34,13 @@ class Match(models.Model):
     option_a = models.CharField(max_length=100, help_text="Toss option A")
     option_b = models.CharField(max_length=100, help_text="Toss option B")
 
-    odds_a = models.DecimalField(max_digits=5, decimal_places=2, default=1.90)
-    odds_b = models.DecimalField(max_digits=5, decimal_places=2, default=1.90)
+    odds_a = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('1.90'))
+    odds_b = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('1.90'))
 
     start_time = models.DateTimeField()
     bet_close_time = models.DateTimeField(null=True, blank=True)
 
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='LIVE')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='UPCOMING')
 
     winner = models.CharField(
         max_length=10,
@@ -56,43 +59,40 @@ class Match(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ['-start_time']
+        ordering = ['start_time']
 
     def __str__(self):
         return self.title
 
     def save(self, *args, **kwargs):
-        # If winner is set → force COMPLETED
         if self.winner:
             self.status = 'COMPLETED'
-
         super().save(*args, **kwargs)
 
-    def update_status_based_on_time(self):
-        """
-        Automatically update status based on current time.
-        Call this before returning match data.
-        """
-        from django.utils import timezone
+    def calculate_status(self):
+        """Calculate correct status without saving."""
+        if self.status in ['COMPLETED', 'CANCELLED']:
+            return self.status
+
         now = timezone.now()
 
-        # Don't change if already Completed or Cancelled
-        if self.status in ['COMPLETED', 'CANCELLED']:
-            return False
-
         if self.bet_close_time and now >= self.bet_close_time:
-            if self.status != 'BET_CLOSED':
-                self.status = 'BET_CLOSED'
-                self.save(update_fields=['status', 'updated_at'])
-                return True
-        else:
-            if self.status != 'LIVE':
-                self.status = 'LIVE'
-                self.save(update_fields=['status', 'updated_at'])
-                return True
+            return 'BET_CLOSED'
 
+        if self.start_time <= now + timedelta(hours=48):
+            return 'LIVE'
+
+        return 'UPCOMING'
+
+    def update_status_based_on_time(self):
+        """Update status in DB only if it changed. Returns True if updated."""
+        new_status = self.calculate_status()
+        if self.status != new_status:
+            self.status = new_status
+            Match.objects.filter(pk=self.pk).update(status=new_status, updated_at=timezone.now())
+            return True
         return False
-        
+
 
 class Bet(models.Model):
     STATUS_CHOICES = (
