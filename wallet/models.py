@@ -6,6 +6,7 @@ class Transaction(models.Model):
     TYPE_CHOICES = (
         ('deposit', 'Deposit'),
         ('withdrawal', 'Withdrawal'),
+        ('withdrawal_refund', 'Withdrawal Refund'),
         ('bet_placed', 'Bet Placed'),
         ('bet_won', 'Bet Won'),
         ('bet_lost', 'Bet Lost'),

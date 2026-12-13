@@ -1,3 +1,4 @@
+from django.contrib.auth import base_user
 import uuid
 
 from rest_framework.views import APIView
@@ -125,7 +126,10 @@ class TransactionHistoryView(APIView):
                 "name": "type",
                 "required": False,
                 "in": "query",
-                "description": "Filter by type: deposit, withdrawal, bet_placed, bet_won, bet_lost, bet_refund, adjustment",
+                "description": (
+    "Filter by type: deposit, withdrawal, withdrawal_refund, "
+    "bet_placed, bet_won, bet_lost, bet_refund, adjustment"
+),
                 "schema": {"type": "string"}
             }
         ]
@@ -179,10 +183,29 @@ class TransactionHistoryView(APIView):
                 "admin_note": wd.admin_note or "",
                 "created_at": wd.created_at,
                 "processed_at": wd.processed_at,
-                "direction": "debit" if status == "approved" else None,
+                "direction": "debit",
             })
 
-        # ========== 3. BET ACTIVITIES (ONE per bet) ==========
+        # ========== 3. WITHDRAWAL REFUNDS ==========
+        refund_txns = Transaction.objects.filter(
+            user=user,
+            type='withdrawal_refund'
+        ).order_by('-created_at')
+
+        for txn in refund_txns:
+            activities.append({
+                "id": f"transaction_{txn.id}",
+                "type": "withdrawal_refund",
+                "amount": str(txn.amount),
+                "status": "completed",
+                "balance_after": str(txn.balance_after),
+                "reference": txn.reference,
+                "description": txn.description,
+                "created_at": txn.created_at,
+                "direction": "credit",
+            })
+
+        # ========== 4. BET ACTIVITIES (ONE per bet) ==========
         bet_types = ['bet_placed', 'bet_won', 'bet_lost', 'bet_refund']
         bet_transactions = Transaction.objects.filter(
             user=user,
@@ -274,7 +297,7 @@ class TransactionHistoryView(APIView):
                 }
             })
 
-        # ========== 4. ADJUSTMENTS (Manual Admin Credit / Debit) ==========
+        # ========== 5. ADJUSTMENTS (Manual Admin Credit / Debit) ==========
         adjustments = Transaction.objects.filter(
             user=user, type='adjustment'
         ).order_by('-created_at')

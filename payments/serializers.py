@@ -38,5 +38,6 @@ class CreateWithdrawalSerializer(serializers.Serializer):
     upi_id = serializers.CharField(max_length=100, required=False, allow_blank=True)
     bank_name = serializers.CharField(max_length=100, required=False, allow_blank=True)
     account_number = serializers.CharField(max_length=30, required=False, allow_blank=True)
+    confirm_account_number = serializers.CharField(max_length=30, required=False, allow_blank=True)
     ifsc_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
     account_holder_name = serializers.CharField(max_length=100, required=False, allow_blank=True)
