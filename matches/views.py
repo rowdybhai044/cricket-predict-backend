@@ -1,3 +1,5 @@
+from re import match
+from django.http import request
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -12,7 +14,8 @@ from drf_spectacular.types import OpenApiTypes
 from .models import Match, Bet
 from .serializers import (
     MatchSerializer, MatchCreateSerializer, MatchUpdateSerializer,
-    PlaceBetSerializer, BetSerializer
+    PlaceBetSerializer, BetSerializer,
+    MatchDetailSerializer, MatchBetSerializer
 )
 from .permissions import IsAdminUser
 from wallet.models import Transaction
@@ -139,43 +142,60 @@ class MatchDetailView(APIView):
 
         return match
 
-    @extend_schema(responses={200: MatchSerializer})
+    @extend_schema(responses={200: MatchDetailSerializer})
     def get(self, request, pk):
         match = self.get_object(pk, request.user)
+
+        is_admin = getattr(request.user, 'role', None) == 'admin'
+
+        serializer_class = MatchDetailSerializer if is_admin else MatchSerializer
+        serializer = serializer_class(match)
+
         return Response({
             'success': True,
+            'data': serializer.data
+        })
+
+    def update_match(self, request, pk, partial=False):
+        with transaction.atomic():
+            try:
+                match = Match.objects.select_for_update().get(pk=pk)
+            except Match.DoesNotExist:
+                raise ValidationError({"detail": ["Match not found"]})
+
+            previous_winner = match.winner
+            
+            serializer = MatchUpdateSerializer(
+                match,
+                data=request.data,
+                partial=partial
+            )
+            serializer.is_valid(raise_exception=True)
+
+            serializer.save()
+
+            settled_count = 0
+
+            # Settle bets only when a winner is assigned for the first time.
+            if previous_winner is None and match.winner is not None:
+                settled_count = self.settle_match_bets(match)
+
+            match.refresh_from_db()
+
+        return Response({
+            'success': True,
+            'message': 'Match updated successfully',
+            'settled_bets': settled_count,
             'match': MatchSerializer(match).data
         })
 
-    @extend_schema(request=MatchUpdateSerializer, responses={200: MatchSerializer})
+
     def put(self, request, pk):
-        match = self.get_object(pk, request.user)
-        serializer = MatchUpdateSerializer(match, data=request.data)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
-        match.refresh_from_db()
-        match.update_status_based_on_time()
-        match.refresh_from_db()
-        return Response({
-            'success': True,
-            'message': 'Match updated successfully',
-            'match': MatchSerializer(match).data
-        })
+        return self.update_match(request, pk, partial=False)
 
-    @extend_schema(request=MatchUpdateSerializer, responses={200: MatchSerializer})
+
     def patch(self, request, pk):
-        match = self.get_object(pk, request.user)
-        serializer = MatchUpdateSerializer(match, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
-        match.refresh_from_db()
-        match.update_status_based_on_time()
-        match.refresh_from_db()
-        return Response({
-            'success': True,
-            'message': 'Match updated successfully',
-            'match': MatchSerializer(match).data
-        })
+        return self.update_match(request, pk, partial=True)
 
     def delete(self, request, pk):
         match = self.get_object(pk, request.user)
@@ -184,6 +204,50 @@ class MatchDetailView(APIView):
             'success': True,
             'message': 'Match deleted successfully'
         })
+
+    
+    def settle_match_bets(self, match):
+        """
+        Settle all pending bets after an admin assigns the winner.
+        Must be called inside transaction.atomic().
+        """
+        pending_bets = list(
+            match.bets.select_for_update()
+            .filter(status='pending')
+            .order_by('user_id', 'id')
+        )
+
+        settled_count = 0
+
+        for bet in pending_bets:
+            user = User.objects.select_for_update().get(id=bet.user_id)
+
+            if bet.chosen_option == match.winner:
+                # Winning bet: credit the full potential payout.
+                user.wallet_balance += bet.potential_payout
+                user.save(update_fields=['wallet_balance'])
+
+                bet.status = 'won'
+
+                Transaction.objects.create(
+                    user=user,
+                    type='bet_won',
+                    direction='credit',
+                    amount=bet.potential_payout,
+                    balance_after=user.wallet_balance,
+                    reference=str(bet.id),
+                    description=f"Bet won on {match.title}"
+                )
+            else:
+                # Losing bet: stake was already deducted when placed.
+                bet.status = 'lost'
+
+            bet.settled_at = timezone.now()
+            bet.save(update_fields=['status', 'settled_at'])
+
+            settled_count += 1
+
+        return settled_count
 
 
 class PlaceBetView(APIView):
@@ -397,3 +461,43 @@ class RefundMatchBetsView(APIView):
             "message": f"Successfully refunded {refunded_count} bet(s).",
             "refunded_count": refunded_count
         })
+
+
+class MatchBetsView(APIView):
+    """
+    GET /api/matches/<id>/bets/
+    Admin only - Paginated list of bets for a specific match
+    """
+    permission_classes = [IsAdminUser]
+    pagination_class = StandardResultsSetPagination
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(name='page', type=OpenApiTypes.INT, location=OpenApiParameter.QUERY, required=False),
+            OpenApiParameter(name='page_size', type=OpenApiTypes.INT, location=OpenApiParameter.QUERY, required=False),
+        ],
+        responses={200: MatchBetSerializer(many=True)}
+    )
+    def get(self, request, pk):
+        try:
+            match = Match.objects.get(pk=pk)
+        except Match.DoesNotExist:
+            raise ValidationError({"detail": ["Match not found"]})
+
+        bets = Bet.objects.filter(match=match).select_related('user').order_by('-created_at')
+
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(bets, request)
+        serializer = MatchBetSerializer(page, many=True)
+
+        return Response({
+            "success": True,
+            "data": {
+                "count": paginator.page.paginator.count,
+                "next": paginator.get_next_link(),
+                "previous": paginator.get_previous_link(),
+                "results": serializer.data
+            }
+        })
+
+
