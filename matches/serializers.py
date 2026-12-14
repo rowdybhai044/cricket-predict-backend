@@ -48,7 +48,7 @@ class MatchUpdateSerializer(serializers.ModelSerializer):
             'title', 'league_name', 'game_type',
             'team_a', 'team_a_code', 'team_b', 'team_b_code',
             'option_a', 'option_b', 'odds_a', 'odds_b',
-            'start_time', 'bet_close_time', 'winner', 'status'
+            'start_time', 'bet_close_time', 'winner'
         ]
 
     def validate(self, data):

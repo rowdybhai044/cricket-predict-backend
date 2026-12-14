@@ -201,17 +201,13 @@ class PlaceBetView(APIView):
         if stake <= 0:
             raise ValidationError({"stake": ["Stake must be greater than 0"]})
 
-        try:
-            match = Match.objects.get(id=match_id)
-        except Match.DoesNotExist:
-            raise ValidationError({"match_id": ["Match not found"]})
-
-        odds = match.odds_a if chosen_option == 'option_a' else match.odds_b
-        potential_payout = stake * odds
-
         with transaction.atomic():
-            match = Match.objects.select_for_update().get(id=match_id)
-        
+            # Lock match first (coordinates with cancel/refund)
+            try:
+                match = Match.objects.select_for_update().get(id=match_id)
+            except Match.DoesNotExist:
+                raise ValidationError({"match_id": ["Match not found"]})
+
             match.update_status_based_on_time()
             match.refresh_from_db()
 
@@ -221,10 +217,14 @@ class PlaceBetView(APIView):
             if match.bet_close_time and timezone.now() >= match.bet_close_time:
                 raise ValidationError({"detail": ["Betting time is over for this match"]})
 
+            # Lock user wallet
             user = User.objects.select_for_update().get(id=request.user.id)
 
             if user.wallet_balance < stake:
                 raise ValidationError({"detail": ["Insufficient wallet balance"]})
+
+            odds = match.odds_a if chosen_option == 'option_a' else match.odds_b
+            potential_payout = stake * odds
 
             user.wallet_balance -= stake
             user.save(update_fields=['wallet_balance'])
@@ -276,4 +276,124 @@ class MyBetsView(APIView):
         return Response({
             'success': True,
             'bets': serializer.data
+        })
+
+
+class CancelMatchView(APIView):
+    """
+    POST /api/matches/<id>/cancel/
+    Admin only
+    """
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(request=None, responses={200: dict})
+    def post(self, request, pk):
+        with transaction.atomic():
+            try:
+                match = Match.objects.select_for_update().get(pk=pk)
+            except Match.DoesNotExist:
+                raise ValidationError({"detail": ["Match not found"]})
+
+            # Status check (never overwrite terminal statuses)
+            if match.status == 'CANCELLED':
+                raise ValidationError({"detail": ["Match is already cancelled."]})
+
+            if match.status == 'COMPLETED':
+                raise ValidationError({"detail": ["Completed matches cannot be cancelled."]})
+
+            if match.status not in ['UPCOMING', 'LIVE', 'BET_CLOSED']:
+                # Refresh time-based status first
+                match.update_status_based_on_time()
+                match.refresh_from_db()
+
+                if match.status not in ['UPCOMING', 'LIVE', 'BET_CLOSED']:
+                    raise ValidationError({
+                        "detail": [f"Match with status {match.status} cannot be cancelled."]
+                    })
+
+            # Check pending bets
+            pending_count = match.bets.filter(status='pending').count()
+            if pending_count > 0:
+                raise ValidationError({
+                    "detail": [
+                        f"You need to settle the bets for this match before cancelling. "
+                        f"There are {pending_count} pending bet(s)."
+                    ]
+                })
+
+            # Safe to cancel
+            match.status = 'CANCELLED'
+            match.save(update_fields=['status', 'updated_at'])
+
+        return Response({
+            "success": True,
+            "message": "Match cancelled successfully.",
+            "match": MatchSerializer(match).data
+        })
+
+
+class RefundMatchBetsView(APIView):
+    """
+    POST /api/matches/<id>/refund-bets/
+    Admin only - Refund all pending bets of a match
+    """
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(request=None, responses={200: dict})
+    def post(self, request, pk):
+        with transaction.atomic():
+            try:
+                match = Match.objects.select_for_update().get(pk=pk)
+            except Match.DoesNotExist:
+                raise ValidationError({"detail": ["Match not found"]})
+
+            if match.status == 'CANCELLED':
+                raise ValidationError({"detail": ["Match is already cancelled."]})
+
+            if match.status == 'COMPLETED':
+                raise ValidationError({"detail": ["Cannot refund bets of a completed match."]})
+
+            # Lock all pending bets
+            pending_bets = list(
+                match.bets.select_for_update().filter(status='pending')
+            )
+
+            if not pending_bets:
+                return Response({
+                    "success": True,
+                    "message": "No pending bets to refund.",
+                    "refunded_count": 0
+                })
+
+            refunded_count = 0
+
+            for bet in pending_bets:
+                # Lock user row
+                user = User.objects.select_for_update().get(id=bet.user_id)
+
+                # Credit original stake
+                user.wallet_balance += bet.stake
+                user.save(update_fields=['wallet_balance'])
+
+                # Update bet
+                bet.status = 'refunded'
+                bet.settled_at = timezone.now()
+                bet.save(update_fields=['status', 'settled_at'])
+
+                # Create refund transaction
+                Transaction.objects.create(
+                    user=user,
+                    type='bet_refund',
+                    direction='credit',
+                    amount=bet.stake,
+                    balance_after=user.wallet_balance,
+                    reference=str(bet.id),
+                    description=f"Bet refunded on {match.title}"
+                )
+                refunded_count += 1
+
+        return Response({
+            "success": True,
+            "message": f"Successfully refunded {refunded_count} bet(s).",
+            "refunded_count": refunded_count
         })
