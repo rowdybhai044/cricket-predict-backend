@@ -15,7 +15,7 @@ class DepositRequest(models.Model):
         related_name='deposit_requests'
     )
     amount = models.DecimalField(max_digits=12, decimal_places=2)
-    utr = models.CharField(max_length=50)
+    utr = models.CharField(max_length=50, unique=True)
     screenshot = models.ImageField(upload_to='deposits/', null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     admin_note = models.TextField(blank=True)

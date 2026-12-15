@@ -4,13 +4,29 @@ from .views import (
     CreateDepositView,
     MyDepositsView,
     CreateWithdrawalView,
-    MyWithdrawalsView
+    MyWithdrawalsView,
+    
+    AdminDepositListView,
+    AdminDepositApproveView,
+    AdminDepositRejectView,
+    AdminWithdrawalListView,
+    AdminWithdrawalPayView,
+    AdminWithdrawalRejectView,
 )
 
 urlpatterns = [
+    # User
     path('qr/', ActiveQRView.as_view(), name='active-qr'),
     path('deposit/', CreateDepositView.as_view(), name='create-deposit'),
     path('my-deposits/', MyDepositsView.as_view(), name='my-deposits'),
-    path('withdraw/', CreateWithdrawalView.as_view(), name='create-withdraw'),
+    path('withdraw/', CreateWithdrawalView.as_view(), name='create-withdrawal'),
     path('my-withdrawals/', MyWithdrawalsView.as_view(), name='my-withdrawals'),
+
+    # Admin
+    path('deposits/', AdminDepositListView.as_view(), name='admin-deposits'),
+    path('deposits/<int:pk>/approve/', AdminDepositApproveView.as_view(), name='admin-deposit-approve'),
+    path('deposits/<int:pk>/reject/', AdminDepositRejectView.as_view(), name='admin-deposit-reject'),
+    path('withdrawals/', AdminWithdrawalListView.as_view(), name='admin-withdrawals'),
+    path('withdrawals/<int:pk>/pay/', AdminWithdrawalPayView.as_view(), name='admin-withdrawal-pay'),
+    path('withdrawals/<int:pk>/reject/', AdminWithdrawalRejectView.as_view(), name='admin-withdrawal-reject'),
 ]

@@ -1,13 +1,22 @@
-from wallet.models import Transaction
-from matches.admin import db_transaction
+from django.db import transaction as db_transaction
+from django.db.models import Q
+from django.utils import timezone
+from django.contrib.auth import get_user_model
+from django.conf import settings
+from django.db import IntegrityError
+
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.exceptions import ValidationError
-from django.conf import settings
+from rest_framework.pagination import PageNumberPagination
+
 from drf_spectacular.utils import extend_schema
+
+from matches.permissions import IsAdminUser
+from wallet.models import Transaction
 
 from .models import DepositRequest, WithdrawalRequest, PaymentQR
 from .serializers import (
@@ -15,8 +24,16 @@ from .serializers import (
     DepositRequestSerializer,
     CreateDepositSerializer,
     WithdrawalRequestSerializer,
-    CreateWithdrawalSerializer
+    CreateWithdrawalSerializer, 
+    AdminDepositSerializer, 
+    AdminWithdrawalSerializer, 
+    AdminNoteSerializer
 )
+
+
+User = get_user_model()
+
+
 
 
 class ActiveQRView(APIView):
@@ -56,12 +73,17 @@ class CreateDepositView(APIView):
         if DepositRequest.objects.filter(utr=utr).exists():
             raise ValidationError({"utr": ["This UTR has already been used"]})
 
-        deposit = DepositRequest.objects.create(
-            user=request.user,
-            amount=amount,
-            utr=utr,
-            screenshot=screenshot
-        )
+        try:
+            deposit = DepositRequest.objects.create(
+                user=request.user,
+                amount=amount,
+                utr=utr,
+                screenshot=screenshot
+            )
+        except IntegrityError:
+            raise ValidationError({
+                "utr": ["This UTR has already been used"]
+            })
 
         return Response({
             'success': True,
@@ -117,16 +139,15 @@ class CreateWithdrawalView(APIView):
             if data.get('account_number') != confirm_account:
                 raise ValidationError({"confirm_account_number": ["Account numbers do not match"]})
 
-        # Check balance
-        if user.wallet_balance < amount:
-            raise ValidationError({"detail": ["Insufficient wallet balance"]})
-
         with db_transaction.atomic():
-            # 1. Deduct wallet immediately
+            user = User.objects.select_for_update().get(pk=request.user.pk)
+
+            if user.wallet_balance < amount:
+                raise ValidationError({"detail": ["Insufficient wallet balance"]})
+
             user.wallet_balance -= amount
             user.save(update_fields=['wallet_balance'])
 
-            # 2. Create withdrawal request
             withdrawal = WithdrawalRequest.objects.create(
                 user=user,
                 amount=amount,
@@ -139,7 +160,6 @@ class CreateWithdrawalView(APIView):
                 status='pending'
             )
 
-            # 3. Create Transaction
             Transaction.objects.create(
                 user=user,
                 type='withdrawal',
@@ -167,4 +187,256 @@ class MyWithdrawalsView(APIView):
         return Response({
             'success': True,
             'withdrawals': serializer.data
+        })
+
+
+class StandardPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = 'page_size'
+    max_page_size = 50
+
+
+class AdminDepositListView(APIView):
+    permission_classes = [IsAdminUser]
+    pagination_class = StandardPagination
+
+    def get(self, request):
+        status_filter = request.query_params.get('status')
+        search = request.query_params.get('search')
+
+        qs = DepositRequest.objects.select_related('user', 'processed_by').all()
+
+        # Status filtering
+        if status_filter == 'history':
+            qs = qs.filter(status__in=['approved', 'rejected'])
+
+        elif status_filter in ['pending', 'approved', 'rejected']:
+            qs = qs.filter(status=status_filter)
+
+        elif status_filter:
+            raise ValidationError({
+                "status": ["Invalid deposit status"]
+            })
+
+        # Search filtering
+        if search:
+            qs = qs.filter(
+                Q(user__mobile__icontains=search) |
+                Q(user__name__icontains=search) |
+                Q(utr__icontains=search)
+            )
+
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(qs, request)
+        serializer = AdminDepositSerializer(page, many=True)
+
+        return Response({
+            "success": True,
+            "count": paginator.page.paginator.count,
+            "next": paginator.get_next_link(),
+            "previous": paginator.get_previous_link(),
+            "results": serializer.data
+        })
+
+
+class AdminDepositApproveView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, pk):
+        note_serializer = AdminNoteSerializer(data=request.data)
+        note_serializer.is_valid(raise_exception=True)
+        admin_note = note_serializer.validated_data.get('admin_note', '')
+
+        with db_transaction.atomic():
+            try:
+                deposit = DepositRequest.objects.select_for_update().get(pk=pk)
+            except DepositRequest.DoesNotExist:
+                raise ValidationError({"detail": ["Deposit request not found"]})
+
+            if deposit.status != 'pending':
+                raise ValidationError({
+                    "detail": [f"Only pending deposits can be approved. Current status: {deposit.status}"]
+                })
+
+            user = User.objects.select_for_update().get(id=deposit.user_id)
+            user.wallet_balance += deposit.amount
+            user.save(update_fields=['wallet_balance'])
+
+            deposit.status = 'approved'
+            deposit.admin_note = admin_note
+            deposit.processed_by = request.user
+            deposit.processed_at = timezone.now()
+            deposit.save()
+
+            Transaction.objects.create(
+                user=user,
+                type='deposit',
+                direction='credit',
+                amount=deposit.amount,
+                balance_after=user.wallet_balance,
+                reference=deposit.utr,
+                description=f"Deposit approved - UTR: {deposit.utr}"
+            )
+
+        return Response({
+            "success": True,
+            "message": "Deposit approved successfully",
+            "deposit": AdminDepositSerializer(deposit).data,
+            "new_balance": str(user.wallet_balance)
+        })
+
+
+class AdminDepositRejectView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, pk):
+        note_serializer = AdminNoteSerializer(data=request.data)
+        note_serializer.is_valid(raise_exception=True)
+        admin_note = note_serializer.validated_data.get('admin_note', '')
+
+        with db_transaction.atomic():
+            try:
+                deposit = DepositRequest.objects.select_for_update().get(pk=pk)
+            except DepositRequest.DoesNotExist:
+                raise ValidationError({"detail": ["Deposit request not found"]})
+
+            if deposit.status != 'pending':
+                raise ValidationError({
+                    "detail": [f"Only pending deposits can be rejected. Current status: {deposit.status}"]
+                })
+
+            deposit.status = 'rejected'
+            deposit.admin_note = admin_note
+            deposit.processed_by = request.user
+            deposit.processed_at = timezone.now()
+            deposit.save()
+
+        return Response({
+            "success": True,
+            "message": "Deposit rejected successfully",
+            "deposit": AdminDepositSerializer(deposit).data
+        })
+
+
+class AdminWithdrawalListView(APIView):
+    permission_classes = [IsAdminUser]
+    pagination_class = StandardPagination
+
+    def get(self, request):
+        status_filter = request.query_params.get('status')
+        search = request.query_params.get('search')
+
+        qs = WithdrawalRequest.objects.select_related('user', 'processed_by').all()
+
+        # Status filtering
+        if status_filter == 'history':
+            qs = qs.filter(status__in=['paid', 'rejected'])
+
+        elif status_filter in ['pending', 'paid', 'rejected']:
+            qs = qs.filter(status=status_filter)
+
+        elif status_filter:
+            raise ValidationError({
+                "status": ["Invalid withdrawal status"]
+            })
+
+        # Search filtering
+        if search:
+            qs = qs.filter(
+                Q(user__mobile__icontains=search) |
+                Q(user__name__icontains=search) |
+                Q(upi_id__icontains=search) |
+                Q(account_number__icontains=search)
+            )
+
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(qs, request)
+        serializer = AdminWithdrawalSerializer(page, many=True)
+
+        return Response({
+            "success": True,
+            "count": paginator.page.paginator.count,
+            "next": paginator.get_next_link(),
+            "previous": paginator.get_previous_link(),
+            "results": serializer.data
+        })
+
+
+class AdminWithdrawalPayView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, pk):
+        note_serializer = AdminNoteSerializer(data=request.data)
+        note_serializer.is_valid(raise_exception=True)
+        admin_note = note_serializer.validated_data.get('admin_note', '')
+
+        with db_transaction.atomic():
+            try:
+                withdrawal = WithdrawalRequest.objects.select_for_update().get(pk=pk)
+            except WithdrawalRequest.DoesNotExist:
+                raise ValidationError({"detail": ["Withdrawal request not found"]})
+
+            if withdrawal.status != 'pending':
+                raise ValidationError({
+                    "detail": [f"Only pending withdrawals can be marked as paid. Current status: {withdrawal.status}"]
+                })
+
+            # Wallet already deducted → only update status
+            withdrawal.status = 'paid'
+            withdrawal.admin_note = admin_note
+            withdrawal.processed_by = request.user
+            withdrawal.processed_at = timezone.now()
+            withdrawal.save()
+
+        return Response({
+            "success": True,
+            "message": "Withdrawal marked as paid successfully",
+            "withdrawal": AdminWithdrawalSerializer(withdrawal).data
+        })
+
+
+class AdminWithdrawalRejectView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, pk):
+        note_serializer = AdminNoteSerializer(data=request.data)
+        note_serializer.is_valid(raise_exception=True)
+        admin_note = note_serializer.validated_data.get('admin_note', '')
+
+        with db_transaction.atomic():
+            try:
+                withdrawal = WithdrawalRequest.objects.select_for_update().get(pk=pk)
+            except WithdrawalRequest.DoesNotExist:
+                raise ValidationError({"detail": ["Withdrawal request not found"]})
+
+            if withdrawal.status != 'pending':
+                raise ValidationError({
+                    "detail": [f"Only pending withdrawals can be rejected. Current status: {withdrawal.status}"]
+                })
+
+            user = User.objects.select_for_update().get(id=withdrawal.user_id)
+            user.wallet_balance += withdrawal.amount
+            user.save(update_fields=['wallet_balance'])
+
+            withdrawal.status = 'rejected'
+            withdrawal.admin_note = admin_note
+            withdrawal.processed_by = request.user
+            withdrawal.processed_at = timezone.now()
+            withdrawal.save()
+
+            Transaction.objects.create(
+                user=user,
+                type='withdrawal_refund',
+                direction='credit',
+                amount=withdrawal.amount,
+                balance_after=user.wallet_balance,
+                reference=str(withdrawal.id),
+                description=f"Withdrawal rejected - Refund of ₹{withdrawal.amount}"
+            )
+
+        return Response({
+            "success": True,
+            "message": "Withdrawal rejected and amount refunded",
+            "withdrawal": AdminWithdrawalSerializer(withdrawal).data,
+            "new_balance": str(user.wallet_balance)
         })
