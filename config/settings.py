@@ -109,6 +109,7 @@ SIMPLE_JWT = {
 SPECTACULAR_SETTINGS = {
     'TITLE': 'TossWin API',
     'VERSION': '1.0.0',
+    'COMPONENT_SPLIT_REQUEST': True,
 }
 
 SESSION_ENGINE = 'django.contrib.sessions.backends.db'

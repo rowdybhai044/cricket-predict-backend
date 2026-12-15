@@ -1,5 +1,6 @@
 from django.db import transaction as db_transaction
 from django.db.models import Q
+from django.db import models 
 from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.conf import settings
@@ -10,7 +11,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.parsers import MultiPartParser, FormParser
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import ValidationError, NotFound
 from rest_framework.pagination import PageNumberPagination
 
 from drf_spectacular.utils import extend_schema
@@ -27,13 +28,13 @@ from .serializers import (
     CreateWithdrawalSerializer, 
     AdminDepositSerializer, 
     AdminWithdrawalSerializer, 
-    AdminNoteSerializer
+    AdminNoteSerializer,
+    AdminPaymentQRSerializer,
+    AdminPaymentQRCreateSerializer
 )
 
 
 User = get_user_model()
-
-
 
 
 class ActiveQRView(APIView):
@@ -440,3 +441,126 @@ class AdminWithdrawalRejectView(APIView):
             "withdrawal": AdminWithdrawalSerializer(withdrawal).data,
             "new_balance": str(user.wallet_balance)
         })
+
+
+class AdminQRListView(APIView):
+    """
+    GET /api/payments/qr/admin/
+    List all QR codes (active first)
+    """
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        qrs = PaymentQR.objects.all()  # already ordered by -is_active, -updated_at
+        serializer = AdminPaymentQRSerializer(qrs, many=True, context={'request': request})
+
+        return Response({
+            "success": True,
+            "count": qrs.count(),
+            "results": serializer.data
+        })
+
+
+class AdminQRCreateView(APIView):
+    """
+    POST /api/payments/qr/admin/create/
+    Create a new QR (always inactive)
+    """
+    permission_classes = [IsAdminUser]
+    parser_classes = [MultiPartParser, FormParser]
+
+    @extend_schema(
+        request={
+            'multipart/form-data': AdminPaymentQRCreateSerializer
+        },
+        responses={201: AdminPaymentQRSerializer},
+    )
+
+    def post(self, request):
+        serializer = AdminPaymentQRCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        qr = serializer.save()
+
+        return Response({
+            "success": True,
+            "message": "QR code created successfully",
+            "qr": AdminPaymentQRSerializer(qr, context={'request': request}).data
+        }, status=status.HTTP_201_CREATED)
+
+
+class AdminQRActivateView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, pk):
+        with db_transaction.atomic():
+            # Acquire SQLite write lock without changing updated_at
+            updated = PaymentQR.objects.filter(pk=pk).update(
+                is_active=models.F('is_active')
+            )
+            if not updated:
+                raise NotFound("QR code not found")
+
+            qr = PaymentQR.objects.get(pk=pk)
+
+            if qr.is_active:
+                return Response({
+                    "success": True,
+                    "message": "QR code is already active",
+                    "qr": AdminPaymentQRSerializer(
+                        qr, context={'request': request}
+                    ).data
+                })
+
+            # Deactivate previous active QR
+            PaymentQR.objects.filter(is_active=True).update(is_active=False)
+
+            # Activate selected QR
+            qr.is_active = True
+            qr.save(update_fields=['is_active', 'updated_at'])
+
+        return Response({
+            "success": True,
+            "message": "QR code activated successfully",
+            "qr": AdminPaymentQRSerializer(
+                qr, context={'request': request}
+            ).data
+        })
+
+
+class AdminQRDeleteView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def delete(self, request, pk):
+        with db_transaction.atomic():
+            try:
+                qr = PaymentQR.objects.get(pk=pk)
+            except PaymentQR.DoesNotExist:
+                raise NotFound("QR code not found")
+
+            if qr.is_active:
+                raise ValidationError({
+                    "qr": [
+                        "This QR code is currently active and cannot be deleted."
+                    ]
+                })
+
+            image_field = qr.qr_image
+            image_name = image_field.name if image_field else None
+            storage = image_field.storage if image_name else None
+
+            qr.delete()
+
+            if image_name:
+                db_transaction.on_commit(
+                    lambda: storage.delete(image_name)
+                    if not PaymentQR.objects.filter(
+                        qr_image=image_name
+                    ).exists()
+                    else None
+                )
+
+        return Response({
+            "success": True,
+            "message": "QR code deleted successfully"
+        })
+

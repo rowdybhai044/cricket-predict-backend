@@ -1,4 +1,5 @@
 from django.db import models
+from django.db.models import Q
 from django.conf import settings
 
 
@@ -88,12 +89,19 @@ class PaymentQR(models.Model):
     title = models.CharField(max_length=100, default="Main UPI QR")
     qr_image = models.ImageField(upload_to='qr_codes/')
     upi_id = models.CharField(max_length=100, blank=True)
-    is_active = models.BooleanField(default=True)
+    is_active = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ['-is_active', '-updated_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['is_active'],
+                condition=Q(is_active=True),
+                name='only_one_active_payment_qr'
+            )
+        ]
 
     def __str__(self):
         return self.title

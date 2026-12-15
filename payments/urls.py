@@ -5,13 +5,18 @@ from .views import (
     MyDepositsView,
     CreateWithdrawalView,
     MyWithdrawalsView,
-    
+
     AdminDepositListView,
     AdminDepositApproveView,
     AdminDepositRejectView,
     AdminWithdrawalListView,
     AdminWithdrawalPayView,
     AdminWithdrawalRejectView,
+
+    AdminQRListView,
+    AdminQRCreateView, 
+    AdminQRActivateView,
+    AdminQRDeleteView,
 )
 
 urlpatterns = [
@@ -29,4 +34,10 @@ urlpatterns = [
     path('withdrawals/', AdminWithdrawalListView.as_view(), name='admin-withdrawals'),
     path('withdrawals/<int:pk>/pay/', AdminWithdrawalPayView.as_view(), name='admin-withdrawal-pay'),
     path('withdrawals/<int:pk>/reject/', AdminWithdrawalRejectView.as_view(), name='admin-withdrawal-reject'),
+
+    #QR
+    path('qr/admin/', AdminQRListView.as_view(), name='admin-qr-list'),
+    path('qr/admin/create/', AdminQRCreateView.as_view(), name='admin-qr-create'),
+    path('qr/admin/<int:pk>/activate/', AdminQRActivateView.as_view(), name='admin-qr-activate'),
+    path('qr/admin/<int:pk>/delete/', AdminQRDeleteView.as_view(), name='admin-qr-delete'),
 ]

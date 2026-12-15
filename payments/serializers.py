@@ -80,3 +80,23 @@ class AdminWithdrawalSerializer(serializers.ModelSerializer):
 class AdminNoteSerializer(serializers.Serializer):
     admin_note = serializers.CharField(required=False, allow_blank=True, max_length=500)
 
+
+class AdminPaymentQRSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PaymentQR
+        fields = [
+            'id', 'title', 'qr_image', 'upi_id',
+            'is_active', 'created_at', 'updated_at'
+        ]
+
+
+class AdminPaymentQRCreateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PaymentQR
+        fields = ['title', 'qr_image', 'upi_id']
+
+    def create(self, validated_data):
+        # Always create as inactive
+        validated_data['is_active'] = False
+        return super().create(validated_data)
+
