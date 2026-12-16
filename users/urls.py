@@ -1,4 +1,5 @@
 from django.urls import path
+from .dashboard_views import AdminDashboardView
 from .views import (
     SignUpView,
     VerifyOTPView,
@@ -46,4 +47,7 @@ urlpatterns = [
     path('admin/<int:pk>/status/', AdminUserStatusView.as_view(), name='admin-user-status'),
     path('admin/admins/', AdminCreateView.as_view(), name='admin-create'),
     path('admin/admins/<int:pk>/', AdminUpdateView.as_view(), name='admin-update'),
+
+    # Admin Dashboard
+    path('admin/dashboard/', AdminDashboardView.as_view(), name='admin-dashboard'),
 ]
