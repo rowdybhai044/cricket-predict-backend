@@ -49,10 +49,20 @@ class ResendOTPSerializer(serializers.Serializer):
     action = serializers.ChoiceField(choices=['login', 'signup', 'register', 'forgot_password'])
 
 
+
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
-        fields = ['id', 'mobile', 'name', 'date_of_birth', 'role', 'wallet_balance', 'date_joined']
+        fields = [
+            'id',
+            'mobile',
+            'name',
+            'date_of_birth',
+            'role',
+            'is_superuser',
+            'wallet_balance',
+            'date_joined',
+        ]
 
 
 class ChangePasswordSerializer(serializers.Serializer):
@@ -80,3 +90,91 @@ class ForgotPasswordResetSerializer(serializers.Serializer):
         if data['new_password'] != data['confirm_new_password']:
             raise serializers.ValidationError({"confirm_new_password": "Passwords do not match."})
         return data
+
+
+class AdminUserListSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = [
+            'id', 'mobile', 'name', 'date_of_birth', 'role',
+            'wallet_balance', 'is_active', 'is_superuser', 'date_joined'
+        ]
+
+
+class AdminUserDetailSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = [
+            'id', 'mobile', 'name', 'date_of_birth', 'role',
+            'wallet_balance', 'is_active', 'is_staff', 'is_superuser',
+            'date_joined'
+        ]
+
+
+class AdminUserStatusSerializer(serializers.Serializer):
+    is_active = serializers.BooleanField()
+
+
+class AdminCreateSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=100)
+    mobile = serializers.CharField(max_length=15)
+    date_of_birth = serializers.DateField(required=False, allow_null=True)
+    password = serializers.CharField(min_length=6, write_only=True)
+    confirm_password = serializers.CharField(min_length=6, write_only=True)
+
+    def validate_mobile(self, value):
+        value = value.strip()
+
+        if not value:
+            raise serializers.ValidationError(
+                "Mobile number is required."
+            )
+
+        qs = User.objects.filter(mobile=value)
+
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+
+        if qs.exists():
+            raise serializers.ValidationError(
+                "Mobile number already registered."
+            )
+
+        return value
+
+    def validate(self, data):
+        if data['password'] != data['confirm_password']:
+            raise serializers.ValidationError({"confirm_password": "Passwords do not match."})
+        return data
+
+
+class AdminUpdateSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=100, required=False)
+    mobile = serializers.CharField(max_length=15, required=False)
+    date_of_birth = serializers.DateField(required=False, allow_null=True)
+    password = serializers.CharField(min_length=6, write_only=True, required=False)
+    confirm_password = serializers.CharField(min_length=6, write_only=True, required=False)
+    is_active = serializers.BooleanField(required=False)
+
+    def validate_mobile(self, value):
+        value = value.strip()
+
+        if not value:
+            raise serializers.ValidationError("Mobile number is required.")
+
+        qs = User.objects.filter(mobile=value)
+
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+
+        if qs.exists():
+            raise serializers.ValidationError("Mobile number already registered.")
+
+        return value
+
+    def validate(self, data):
+        if 'password' in data or 'confirm_password' in data:
+            if data.get('password') != data.get('confirm_password'):
+                raise serializers.ValidationError({"confirm_password": "Passwords do not match."})
+        return data
+

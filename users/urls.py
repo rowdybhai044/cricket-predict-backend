@@ -9,6 +9,13 @@ from .views import (
     ChangePasswordView,
     ForgotPasswordSendOTPView,
     ForgotPasswordResetView,
+
+    #Admin
+    AdminUserListView,
+    AdminUserDetailView,
+    AdminUserStatusView,
+    AdminCreateView,
+    AdminUpdateView,
 )
 
 urlpatterns = [
@@ -32,4 +39,11 @@ urlpatterns = [
 
     # Profile
     path('profile/', ProfileView.as_view(), name='profile'),
+
+    # User & Admin Management
+    path('admin/', AdminUserListView.as_view(), name='admin-user-list'),
+    path('admin/<int:pk>/', AdminUserDetailView.as_view(), name='admin-user-detail'),
+    path('admin/<int:pk>/status/', AdminUserStatusView.as_view(), name='admin-user-status'),
+    path('admin/admins/', AdminCreateView.as_view(), name='admin-create'),
+    path('admin/admins/<int:pk>/', AdminUpdateView.as_view(), name='admin-update'),
 ]

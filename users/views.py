@@ -2,12 +2,16 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import ValidationError, NotFound
 from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework.pagination import PageNumberPagination
+
 from drf_spectacular.utils import extend_schema
+
 from django.contrib.auth import authenticate
 from django.contrib.auth.hashers import make_password
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from datetime import timedelta
 
@@ -21,8 +25,16 @@ from .serializers import (
     UserSerializer,
     ChangePasswordSerializer,
     ForgotPasswordSendOTPSerializer,
-    ForgotPasswordResetSerializer
+    ForgotPasswordResetSerializer,
+
+    AdminUserListSerializer,
+    AdminUserDetailSerializer,
+    AdminUserStatusSerializer,
+    AdminCreateSerializer,
+    AdminUpdateSerializer,
 )
+
+from matches.permissions import IsAdminUser, IsSuperUser
 
 
 def get_tokens_for_user(user):
@@ -208,6 +220,11 @@ class VerifyOTPView(APIView):
             except User.DoesNotExist:
                 raise ValidationError({"mobile": ["User not found"]})
 
+            if not user.is_active:
+                raise ValidationError({
+                    "detail": ["Your account is inactive. Please contact support."]
+                })
+
             otp_obj.is_verified = True
             otp_obj.save()
 
@@ -388,3 +405,194 @@ class ForgotPasswordResetView(APIView):
             'message': 'Password reset successfully'
         })
         
+
+# Admin Views
+class StandardPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = 'page_size'
+    max_page_size = 50
+
+
+class AdminUserListView(APIView):
+    """GET /api/users/admin/ — Both Admin & Super Admin"""
+    permission_classes = [IsAdminUser]
+    pagination_class = StandardPagination
+
+    def get(self, request):
+        role = request.query_params.get('role')
+        is_active = request.query_params.get('is_active')
+        search = request.query_params.get('search')
+
+        qs = User.objects.all().order_by('-date_joined')
+
+        if role:
+            if role not in ['user', 'admin']:
+                raise ValidationError({"role": ["Role must be either 'user' or 'admin'."]})
+            qs = qs.filter(role=role)
+
+        if is_active:
+            if is_active.lower() not in ['true', 'false']:
+                raise ValidationError({"is_active": ["Value must be true or false."]})
+            qs = qs.filter(is_active=is_active.lower() == 'true')
+
+        if search:
+            qs = qs.filter(Q(name__icontains=search) | Q(mobile__icontains=search))
+
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(qs, request)
+        serializer = AdminUserListSerializer(page, many=True)
+
+        return Response({
+            "success": True,
+            "message": "Users retrieved successfully",
+            "count": paginator.page.paginator.count,
+            "next": paginator.get_next_link(),
+            "previous": paginator.get_previous_link(),
+            "results": serializer.data
+        })
+
+
+class AdminUserDetailView(APIView):
+    """GET /api/users/admin/<id>/ — Both Admin & Super Admin"""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, pk):
+        try:
+            user = User.objects.get(pk=pk)
+        except User.DoesNotExist:
+            raise NotFound("User not found")
+
+        return Response({
+            "success": True,
+            "data": AdminUserDetailSerializer(user).data
+        })
+
+
+class AdminUserStatusView(APIView):
+    """
+    PATCH /api/auth/admin/<id>/status/
+    Super Admin only — Activate / Deactivate users and regular admins.
+    Super admins cannot be modified.
+    """
+    permission_classes = [IsSuperUser]
+
+    @extend_schema(
+        request=AdminUserStatusSerializer,
+        description="Activate or deactivate a normal user or regular admin. Super admin accounts cannot be modified.",
+        responses={200: AdminUserDetailSerializer},
+    )
+
+    def patch(self, request, pk):
+        serializer = AdminUserStatusSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        is_active = serializer.validated_data['is_active']
+
+        try:
+            user = User.objects.get(pk=pk)
+        except User.DoesNotExist:
+            raise NotFound("User not found")
+
+        # Prevent modifying own account
+        if user.id == request.user.id:
+            raise ValidationError({
+                "detail": ["You cannot change your own status."]
+            })
+
+        # Prevent modifying any super admin
+        if user.is_superuser:
+            raise ValidationError({
+                "detail": ["You cannot change a super admin's status."]
+            })
+
+        user.is_active = is_active
+        user.save(update_fields=['is_active'])
+
+        account_type = 'Admin' if user.role == 'admin' else 'User'
+
+        return Response({
+            "success": True,
+            "message": f"{account_type} {'activated' if is_active else 'deactivated'} successfully",
+            "data": AdminUserDetailSerializer(user).data
+        })
+
+
+class AdminCreateView(APIView):
+    """POST /api/users/admin/admins/ — Super Admin only"""
+    permission_classes = [IsSuperUser]
+
+    @extend_schema(
+        request=AdminCreateSerializer,
+        description="Create a regular admin account. Cannot create a super admin.",
+        responses={201: AdminUserDetailSerializer},
+    )
+
+    def post(self, request):
+        serializer = AdminCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        with transaction.atomic():
+            admin = User.objects.create_user(
+                mobile=data['mobile'],
+                password=data['password'],
+                name=data['name'],
+                date_of_birth=data.get('date_of_birth'),
+                role='admin',
+                is_staff=True,
+                is_superuser=False,   # Never create superuser via API
+                is_active=True
+            )
+
+        return Response({
+            "success": True,
+            "message": "Admin created successfully",
+            "data": AdminUserDetailSerializer(admin).data
+        }, status=201)
+
+
+class AdminUpdateView(APIView):
+    """PATCH /api/users/admin/admins/<id>/ — Super Admin only"""
+    permission_classes = [IsSuperUser]
+
+    @extend_schema(
+        request=AdminUpdateSerializer,
+        description="Update a regular admin's details, password or active status.",
+        responses={200: AdminUserDetailSerializer},
+    )
+
+    def patch(self, request, pk):
+        try:
+            admin = User.objects.get(pk=pk, role='admin')
+        except User.DoesNotExist:
+            raise NotFound("Admin not found")
+
+        if admin.id == request.user.id:
+            raise ValidationError({"detail": ["You cannot edit your own account through this endpoint."]})
+
+        if admin.is_superuser:
+            raise ValidationError({"detail": ["You cannot modify a super admin account."]})
+
+        serializer = AdminUpdateSerializer(admin, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        with transaction.atomic():
+            if 'name' in data:
+                admin.name = data['name']
+            if 'mobile' in data:
+                admin.mobile = data['mobile']
+            if 'date_of_birth' in data:
+                admin.date_of_birth = data['date_of_birth']
+            if 'is_active' in data:
+                admin.is_active = data['is_active']
+            if 'password' in data:
+                admin.set_password(data['password'])
+            admin.save()
+
+        return Response({
+            "success": True,
+            "message": "Admin updated successfully",
+            "data": AdminUserDetailSerializer(admin).data
+        })
+
