@@ -7,7 +7,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework import serializers
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import extend_schema, OpenApiParameter
+from drf_spectacular.types import OpenApiTypes
 from django.db import transaction as db_transaction
 from collections import defaultdict
 from decimal import Decimal
@@ -20,9 +21,19 @@ from users.models import User
 
 
 class StandardResultsSetPagination(PageNumberPagination):
-    page_size = 20
+    page_size = 10
     page_size_query_param = 'page_size'
-    max_page_size = 100
+    max_page_size = 50
+
+    def get_paginated_response(self, data):
+        return Response({
+            'success': True,
+            'message': 'Transactions fetched successfully.',
+            'count': self.page.paginator.count,
+            'next': self.get_next_link(),
+            'previous': self.get_previous_link(),
+            'results': data
+        })
 
 
 # ==================== SERIALIZER ====================
@@ -122,16 +133,28 @@ class TransactionHistoryView(APIView):
 
     @extend_schema(
         parameters=[
-            {
-                "name": "type",
-                "required": False,
-                "in": "query",
-                "description": (
-    "Filter by type: deposit, withdrawal, withdrawal_refund, "
-    "bet_placed, bet_won, bet_lost, bet_refund, adjustment"
-),
-                "schema": {"type": "string"}
-            }
+            OpenApiParameter(
+                name='type',
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description=(
+                    'Filter by type: deposit, withdrawal, withdrawal_refund, '
+                    'bet_placed, bet_won, bet_lost, bet_refund, adjustment'
+                )
+            ),
+            OpenApiParameter(
+                name='page',
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False
+            ),
+            OpenApiParameter(
+                name='page_size',
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False
+            ),
         ]
     )
     def get(self, request):
@@ -324,7 +347,6 @@ class TransactionHistoryView(APIView):
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(activities, request)
 
-        return paginator.get_paginated_response({
-            "success": True,
-            "transactions": page
-        })
+        return paginator.get_paginated_response(page)
+
+        

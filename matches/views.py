@@ -56,6 +56,22 @@ class TeamPagination(PageNumberPagination):
         })
 
 
+class MyBetsPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = 'page_size'
+    max_page_size = 50
+
+    def get_paginated_response(self, data):
+        return Response({
+            'success': True,
+            'message': 'Bets fetched successfully.',
+            'count': self.page.paginator.count,
+            'next': self.get_next_link(),
+            'previous': self.get_previous_link(),
+            'results': data
+        })
+
+
 class MatchListCreateView(APIView):
     """
     GET  /api/matches/          - List matches (role-based)
@@ -372,36 +388,66 @@ class PlaceBetView(APIView):
 
 class MyBetsView(APIView):
     permission_classes = [IsAuthenticated]
+    pagination_class = MyBetsPagination
 
     @extend_schema(
         parameters=[
-            OpenApiParameter(name='status', type=OpenApiTypes.STR, location=OpenApiParameter.QUERY, required=False)
+            OpenApiParameter(
+                name='status',
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description='Filter by pending, won, lost, cancelled or refunded.'
+            ),
+            OpenApiParameter(
+                name='page',
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False
+            ),
+            OpenApiParameter(
+                name='page_size',
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False
+            ),
         ],
         responses={200: BetSerializer(many=True)}
     )
     def get(self, request):
         status_filter = request.query_params.get('status')
+
         bets = Bet.objects.filter(
             user=request.user
         ).select_related(
             'match',
             'match__team_a_ref',
             'match__team_b_ref'
-        )
+        ).order_by('-created_at', '-id')
 
-        if status_filter in ['pending', 'won', 'lost', 'cancelled', 'refunded']:
+        if status_filter:
+            valid_statuses = [
+                'pending', 'won', 'lost', 'cancelled', 'refunded'
+            ]
+
+            if status_filter not in valid_statuses:
+                raise ValidationError({
+                    'status': ['Invalid bet status.']
+                })
+
             bets = bets.filter(status=status_filter)
 
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(bets, request)
+
         serializer = BetSerializer(
-            bets,
+            page,
             many=True,
             context={'request': request}
         )
-        return Response({
-            'success': True,
-            'bets': serializer.data
-        })
 
+        return paginator.get_paginated_response(serializer.data)
+        
 
 class CancelMatchView(APIView):
     """
