@@ -7,9 +7,15 @@ from .views import (
     CancelMatchView,
     RefundMatchBetsView,
     MatchBetsView,
+    TeamListCreateView,
+    TeamDetailView,
 )
 
 urlpatterns = [
+    # Teams
+    path('teams/', TeamListCreateView.as_view(), name='team-list-create'),
+    path('teams/<int:pk>/', TeamDetailView.as_view(), name='team-detail'),
+
     path('', MatchListCreateView.as_view(), name='match-list-create'),
     path('<int:pk>/', MatchDetailView.as_view(), name='match-detail'),
 

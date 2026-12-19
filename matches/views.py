@@ -1,5 +1,4 @@
-from re import match
-from django.http import request
+from .permissions import IsAdminUser, IsSuperUser
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -10,14 +9,17 @@ from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema, OpenApiParameter
 from drf_spectacular.types import OpenApiTypes
+from django.db.models import Q
+from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from rest_framework.exceptions import NotFound
 
-from .models import Match, Bet
+from .models import Match, Bet, Team
 from .serializers import (
     MatchSerializer, MatchCreateSerializer, MatchUpdateSerializer,
     PlaceBetSerializer, BetSerializer,
-    MatchDetailSerializer, MatchBetSerializer
+    MatchDetailSerializer, MatchBetSerializer,
+    TeamSerializer, TeamCreateUpdateSerializer,
 )
-from .permissions import IsAdminUser
 from wallet.models import Transaction
 from users.models import User
 
@@ -35,6 +37,22 @@ class StandardResultsSetPagination(PageNumberPagination):
             'next': self.get_next_link(),
             'previous': self.get_previous_link(),
             'results': data
+        })
+
+
+class TeamPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = 'page_size'
+    max_page_size = 50
+
+    def get_paginated_response(self, data):
+        return Response({
+            'success': True,
+            'message': 'Teams fetched successfully.',
+            'count': self.page.paginator.count,
+            'next': self.get_next_link(),
+            'previous': self.get_previous_link(),
+            'results': data,
         })
 
 
@@ -63,14 +81,20 @@ class MatchListCreateView(APIView):
         user = request.user
         is_admin = getattr(user, 'role', None) == 'admin'
 
-        matches = Match.objects.all().order_by('start_time')
+        matches = Match.objects.select_related(
+            'team_a_ref',
+            'team_b_ref'
+        ).order_by('start_time')
 
         # Efficient status update (only non-final matches)
         for match in matches.exclude(status__in=['COMPLETED', 'CANCELLED']):
             match.update_status_based_on_time()
 
         # Re-fetch after possible updates
-        matches = Match.objects.all().order_by('start_time')
+        matches = Match.objects.select_related(
+            'team_a_ref',
+            'team_b_ref'
+        ).order_by('start_time')
 
         # Status filtering
         status_param = request.query_params.get('status')
@@ -97,7 +121,11 @@ class MatchListCreateView(APIView):
 
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(matches, request)
-        serializer = MatchSerializer(page, many=True)
+        serializer = MatchSerializer(
+            page,
+            many=True,
+            context={'request': request}
+        )
         return paginator.get_paginated_response(serializer.data)
 
     @extend_schema(request=MatchCreateSerializer, responses={201: MatchSerializer})
@@ -111,7 +139,10 @@ class MatchListCreateView(APIView):
         return Response({
             'success': True,
             'message': 'Match created successfully',
-            'match': MatchSerializer(match).data
+            'match': MatchSerializer(
+                match,
+                context={'request': request}
+            ).data
         }, status=status.HTTP_201_CREATED)
 
 
@@ -130,11 +161,15 @@ class MatchDetailView(APIView):
     def get_object(self, pk, user):
         try:
             match = Match.objects.get(pk=pk)
+
+            match.update_status_based_on_time()
+
+            match = Match.objects.select_related(
+                'team_a_ref',
+                'team_b_ref'
+            ).get(pk=pk)
         except Match.DoesNotExist:
             raise ValidationError({"detail": ["Match not found"]})
-
-        match.update_status_based_on_time()
-        match.refresh_from_db()
 
         is_admin = getattr(user, 'role', None) == 'admin'
         if not is_admin and match.status not in ['UPCOMING', 'LIVE']:
@@ -149,7 +184,10 @@ class MatchDetailView(APIView):
         is_admin = getattr(request.user, 'role', None) == 'admin'
 
         serializer_class = MatchDetailSerializer if is_admin else MatchSerializer
-        serializer = serializer_class(match)
+        serializer = serializer_class(
+            match,
+            context={'request': request}
+        )
 
         return Response({
             'success': True,
@@ -159,7 +197,10 @@ class MatchDetailView(APIView):
     def update_match(self, request, pk, partial=False):
         with transaction.atomic():
             try:
-                match = Match.objects.select_for_update().get(pk=pk)
+                match = Match.objects.select_for_update().select_related(
+                    'team_a_ref',
+                    'team_b_ref'
+                ).get(pk=pk)
             except Match.DoesNotExist:
                 raise ValidationError({"detail": ["Match not found"]})
 
@@ -180,13 +221,19 @@ class MatchDetailView(APIView):
             if previous_winner is None and match.winner is not None:
                 settled_count = self.settle_match_bets(match)
 
-            match.refresh_from_db()
+            match = Match.objects.select_related(
+                'team_a_ref',
+                'team_b_ref'
+            ).get(pk=pk)
 
         return Response({
             'success': True,
             'message': 'Match updated successfully',
             'settled_bets': settled_count,
-            'match': MatchSerializer(match).data
+            'match': MatchSerializer(
+                match,
+                context={'request': request}
+            ).data
         })
 
 
@@ -315,7 +362,10 @@ class PlaceBetView(APIView):
         return Response({
             'success': True,
             'message': 'Bet placed successfully',
-            'bet': BetSerializer(bet).data,
+            'bet': BetSerializer(
+                bet,
+                context={'request': request}
+            ).data,
             'new_balance': str(user.wallet_balance)
         }, status=status.HTTP_201_CREATED)
 
@@ -331,12 +381,22 @@ class MyBetsView(APIView):
     )
     def get(self, request):
         status_filter = request.query_params.get('status')
-        bets = Bet.objects.filter(user=request.user).select_related('match')
+        bets = Bet.objects.filter(
+            user=request.user
+        ).select_related(
+            'match',
+            'match__team_a_ref',
+            'match__team_b_ref'
+        )
 
         if status_filter in ['pending', 'won', 'lost', 'cancelled', 'refunded']:
             bets = bets.filter(status=status_filter)
 
-        serializer = BetSerializer(bets, many=True)
+        serializer = BetSerializer(
+            bets,
+            many=True,
+            context={'request': request}
+        )
         return Response({
             'success': True,
             'bets': serializer.data
@@ -392,7 +452,10 @@ class CancelMatchView(APIView):
         return Response({
             "success": True,
             "message": "Match cancelled successfully.",
-            "match": MatchSerializer(match).data
+            'match': MatchSerializer(
+                match,
+                context={'request': request}
+            ).data
         })
 
 
@@ -501,3 +564,177 @@ class MatchBetsView(APIView):
         })
 
 
+class TeamListCreateView(APIView):
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def get_permissions(self):
+        return [IsAdminUser()]
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name='search',
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description='Search by team name or short name.'
+            ),
+            OpenApiParameter(
+                name='league',
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description='Filter by league.'
+            ),
+            OpenApiParameter(
+                name='is_active',
+                type=OpenApiTypes.BOOL,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description='Filter active or inactive teams.'
+            ),
+            OpenApiParameter(
+                name='page',
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False,
+            ),
+            OpenApiParameter(
+                name='page_size',
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False,
+            ),
+        ],
+        responses={200: TeamSerializer(many=True)}
+    )
+    def get(self, request):
+        teams = Team.objects.all()
+
+        # By default, show active teams only.
+        active_param = request.query_params.get('is_active')
+
+        if active_param is None:
+            teams = teams.filter(is_active=True)
+        elif active_param.lower() in ['true', '1']:
+            teams = teams.filter(is_active=True)
+        elif active_param.lower() in ['false', '0']:
+            teams = teams.filter(is_active=False)
+        else:
+            raise ValidationError({
+                'is_active': ['Enter true or false.']
+            })
+
+        # League filter
+        league = request.query_params.get('league')
+
+        if league:
+            valid_leagues = dict(Team.LEAGUE_CHOICES)
+
+            if league not in valid_leagues:
+                raise ValidationError({
+                    'league': ['Invalid league.']
+                })
+
+            teams = teams.filter(league=league)
+
+        # Search
+        search = request.query_params.get('search', '').strip()
+
+        if search:
+            teams = teams.filter(
+                Q(name__icontains=search) |
+                Q(short_name__icontains=search)
+            )
+
+        teams = teams.order_by('league', 'name')
+
+        paginator = TeamPagination()
+        page = paginator.paginate_queryset(teams, request)
+
+        serializer = TeamSerializer(
+            page,
+            many=True,
+            context={'request': request}
+        )
+
+        return paginator.get_paginated_response(serializer.data)
+
+    @extend_schema(
+        request=TeamCreateUpdateSerializer,
+        responses={201: TeamSerializer}
+    )
+    def post(self, request):
+        serializer = TeamCreateUpdateSerializer(
+            data=request.data,
+            context={'request': request}
+        )
+
+        serializer.is_valid(raise_exception=True)
+        team = serializer.save()
+
+        return Response({
+            'success': True,
+            'message': 'Team created successfully.',
+            'data': TeamSerializer(
+                team,
+                context={'request': request}
+            ).data
+        }, status=status.HTTP_201_CREATED)
+
+
+class TeamDetailView(APIView):
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def get_permissions(self):
+        return [IsAdminUser()]
+
+    def get_object(self, pk):
+        try:
+            return Team.objects.get(pk=pk)
+        except Team.DoesNotExist:
+            raise NotFound("Team not found.")
+
+    @extend_schema(
+        responses={200: TeamSerializer}
+    )
+    def get(self, request, pk):
+        team = self.get_object(pk)
+
+        serializer = TeamSerializer(
+            team,
+            context={'request': request}
+        )
+
+        return Response({
+            'success': True,
+            'data': serializer.data
+        })
+
+    @extend_schema(
+        request=TeamCreateUpdateSerializer,
+        responses={200: TeamSerializer}
+    )
+    def patch(self, request, pk):
+        team = self.get_object(pk)
+
+        serializer = TeamCreateUpdateSerializer(
+            team,
+            data=request.data,
+            partial=True,
+            context={'request': request}
+        )
+
+        serializer.is_valid(raise_exception=True)
+        team = serializer.save()
+
+        return Response({
+            'success': True,
+            'message': 'Team updated successfully.',
+            'data': TeamSerializer(
+                team,
+                context={'request': request}
+            ).data
+        })
+
+        

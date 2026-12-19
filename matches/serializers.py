@@ -1,30 +1,65 @@
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 from django.utils import timezone
-from .models import Match, Bet
+from .models import Match, Bet, Team
 from django.db.models import Count, Sum, Q
 from decimal import Decimal
 
 
+class MatchTeamSerializer(serializers.ModelSerializer):
+    image = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Team
+        fields = ['id', 'name', 'short_name', 'league', 'image']
+
+    def get_image(self, obj):
+        request = self.context.get('request')
+
+        if obj.image:
+            url = obj.image.url
+            return request.build_absolute_uri(url) if request else url
+
+        return None
+
+
 class MatchSerializer(serializers.ModelSerializer):
+    team_a_ref = serializers.PrimaryKeyRelatedField(read_only=True)
+    team_b_ref = serializers.PrimaryKeyRelatedField(read_only=True)
+
+    team_a_details = MatchTeamSerializer(source='team_a_ref', read_only=True)
+    team_b_details = MatchTeamSerializer(source='team_b_ref', read_only=True)
+
     class Meta:
         model = Match
         fields = [
             'id', 'title', 'league_name', 'game_type',
             'team_a', 'team_a_code', 'team_b', 'team_b_code',
+            'team_a_ref', 'team_a_details',
+            'team_b_ref', 'team_b_details',
             'option_a', 'option_b', 'odds_a', 'odds_b',
             'start_time', 'bet_close_time', 'status', 'winner'
         ]
 
 
 class MatchCreateSerializer(serializers.ModelSerializer):
-    """Admin - Create match (no winner)"""
+    """Admin - Create match using Team references only."""
+
+    team_a_ref = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.filter(is_active=True),
+        required=True
+    )
+    team_b_ref = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.filter(is_active=True),
+        required=True
+    )
+
     class Meta:
         model = Match
         fields = [
             'title', 'league_name', 'game_type',
-            'team_a', 'team_a_code', 'team_b', 'team_b_code',
-            'option_a', 'option_b', 'odds_a', 'odds_b',
+            'team_a_ref', 'team_b_ref',
+            'odds_a', 'odds_b',
             'start_time', 'bet_close_time'
         ]
 
@@ -33,23 +68,50 @@ class MatchCreateSerializer(serializers.ModelSerializer):
         bet_close_time = data.get('bet_close_time')
 
         if not bet_close_time:
-            raise ValidationError({"bet_close_time": ["Bet close time is required."]})
-
-        if start_time and bet_close_time and bet_close_time >= start_time:
             raise ValidationError({
-                "bet_close_time": ["Bet close time must be before start time."]
+                'bet_close_time': ['Bet close time is required.']
             })
+
+        if start_time and bet_close_time >= start_time:
+            raise ValidationError({
+                'bet_close_time': [
+                    'Bet close time must be before start time.'
+                ]
+            })
+
+        team_a = data['team_a_ref']
+        team_b = data['team_b_ref']
+
+        # Automatically generate team information and betting options.
+        data['team_a'] = team_a.name
+        data['team_a_code'] = team_a.short_name
+        data['team_b'] = team_b.name
+        data['team_b_code'] = team_b.short_name
+
+        data['option_a'] = team_a.short_name
+        data['option_b'] = team_b.short_name
+
         return data
 
 
 class MatchUpdateSerializer(serializers.ModelSerializer):
-    """Admin - Update match (includes winner)"""
+    """Admin - Update match using Team references only."""
+
+    team_a_ref = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.filter(is_active=True),
+        required=False
+    )
+    team_b_ref = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.filter(is_active=True),
+        required=False
+    )
+
     class Meta:
         model = Match
         fields = [
             'title', 'league_name', 'game_type',
-            'team_a', 'team_a_code', 'team_b', 'team_b_code',
-            'option_a', 'option_b', 'odds_a', 'odds_b',
+            'team_a_ref', 'team_b_ref',
+            'odds_a', 'odds_b',
             'start_time', 'bet_close_time', 'winner'
         ]
 
@@ -69,22 +131,40 @@ class MatchUpdateSerializer(serializers.ModelSerializer):
         if instance and instance.winner:
             if winner is not None and winner != instance.winner:
                 raise ValidationError({
-                "winner": [
-                    "Winner has already been assigned and cannot be changed."
-                ]
-            })
+                    'winner': [
+                        'Winner has already been assigned and cannot be changed.'
+                    ]
+                })
 
         if start_time and bet_close_time and bet_close_time >= start_time:
             raise ValidationError({
-                "bet_close_time": ["Bet close time must be before start time."]
-            })
-
-        if winner and timezone.now() < instance.start_time:
-            raise ValidationError({
-                "winner": [
-                    "Winner can only be appointed at or after the match start time."
+                'bet_close_time': [
+                    'Bet close time must be before start time.'
                 ]
             })
+
+        if winner and instance and timezone.now() < instance.start_time:
+            raise ValidationError({
+                'winner': [
+                    'Winner can only be appointed at or after the match start time.'
+                ]
+            })
+
+        # Update Team A information only when Team A is supplied.
+        if 'team_a_ref' in data:
+            team_a = data['team_a_ref']
+
+            data['team_a'] = team_a.name
+            data['team_a_code'] = team_a.short_name
+            data['option_a'] = team_a.short_name
+
+        # Update Team B information only when Team B is supplied.
+        if 'team_b_ref' in data:
+            team_b = data['team_b_ref']
+
+            data['team_b'] = team_b.name
+            data['team_b_code'] = team_b.short_name
+            data['option_b'] = team_b.short_name
 
         return data
 
@@ -96,11 +176,19 @@ class PlaceBetSerializer(serializers.Serializer):
 
 
 class SimpleMatchSerializer(serializers.ModelSerializer):
+    team_a_ref = serializers.PrimaryKeyRelatedField(read_only=True)
+    team_b_ref = serializers.PrimaryKeyRelatedField(read_only=True)
+
+    team_a_details = MatchTeamSerializer(source='team_a_ref', read_only=True)
+    team_b_details = MatchTeamSerializer(source='team_b_ref', read_only=True)
+
     class Meta:
         model = Match
         fields = [
             'id', 'title', 'league_name', 'game_type',
             'team_a', 'team_a_code', 'team_b', 'team_b_code',
+            'team_a_ref', 'team_a_details',
+            'team_b_ref', 'team_b_details',
             'option_a', 'option_b',
             'start_time', 'bet_close_time', 'status', 'winner'
         ]
@@ -130,11 +218,19 @@ class MatchBetStatisticsSerializer(serializers.Serializer):
 class MatchDetailSerializer(serializers.ModelSerializer):
     bet_statistics = serializers.SerializerMethodField()
 
+    team_a_ref = serializers.PrimaryKeyRelatedField(read_only=True)
+    team_b_ref = serializers.PrimaryKeyRelatedField(read_only=True)
+
+    team_a_details = MatchTeamSerializer(source='team_a_ref', read_only=True)
+    team_b_details = MatchTeamSerializer(source='team_b_ref', read_only=True)
+
     class Meta:
         model = Match
         fields = [
             'id', 'title', 'league_name', 'game_type',
             'team_a', 'team_a_code', 'team_b', 'team_b_code',
+            'team_a_ref', 'team_a_details',
+            'team_b_ref', 'team_b_details',
             'option_a', 'option_b', 'odds_a', 'odds_b',
             'start_time', 'bet_close_time', 'status', 'winner',
             'bet_statistics'
@@ -182,4 +278,90 @@ class MatchBetSerializer(serializers.ModelSerializer):
             'id', 'user', 'chosen_option', 'stake', 'odds',
             'potential_payout', 'status', 'created_at'
         ]
+
+
+class TeamSerializer(serializers.ModelSerializer):
+    image = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Team
+        fields = [
+            'id',
+            'name',
+            'short_name',
+            'league',
+            'image',
+            'is_active',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'created_at', 'updated_at']
+
+    def get_image(self, obj):
+        request = self.context.get('request')
+
+        if obj.image:
+            url = obj.image.url
+            return request.build_absolute_uri(url) if request else url
+
+        return None
+
+
+class TeamCreateUpdateSerializer(serializers.ModelSerializer):
+
+    class Meta:
+        model = Team
+        fields = [
+            'name',
+            'short_name',
+            'league',
+            'image',
+            'is_active',
+        ]
+
+    def validate_name(self, value):
+        value = (value or '').strip()
+
+        if not value:
+            raise ValidationError("Team name is required.")
+
+        return value
+
+    def validate_short_name(self, value):
+        value = (value or '').strip().upper()
+
+        if not value:
+            raise ValidationError("Team short name is required.")
+
+        return value
+
+    def validate(self, attrs):
+        instance = self.instance
+
+        league = attrs.get(
+            'league',
+            instance.league if instance else None
+        )
+        short_name = attrs.get(
+            'short_name',
+            instance.short_name if instance else None
+        )
+
+        if league and short_name:
+            queryset = Team.objects.filter(
+                league=league,
+                short_name__iexact=short_name
+            )
+
+            if instance:
+                queryset = queryset.exclude(pk=instance.pk)
+
+            if queryset.exists():
+                raise ValidationError({
+                    'short_name': [
+                        'This short name already exists in this league.'
+                    ]
+                })
+
+        return attrs
 

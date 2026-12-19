@@ -3,6 +3,67 @@ from django.conf import settings
 from django.utils import timezone
 from datetime import timedelta
 from decimal import Decimal
+from django.core.exceptions import ValidationError
+
+
+class Team(models.Model):
+
+    LEAGUE_CHOICES = [
+        ('IPL', 'Indian Premier League'),
+        ('WPL', "Women's Premier League"),
+        ('BBL', 'Big Bash League'),
+        ('SA20', 'South Africa T20 League'),
+        ('HUNDRED', 'The Hundred'),
+        ('INTERNATIONAL', 'International'),
+        ('UNDER_19', 'Under-19'),
+    ]
+
+    name = models.CharField(max_length=100)
+
+    short_name = models.CharField(max_length=15)
+
+    image = models.ImageField(
+        upload_to='teams/',
+        null=True,
+        blank=True
+    )
+
+    league = models.CharField(
+        max_length=20,
+        choices=LEAGUE_CHOICES
+    )
+
+    is_active = models.BooleanField(default=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['league', 'name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['league', 'short_name'],
+                name='unique_team_short_name_per_league'
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.short_name})"
+
+    def clean(self):
+        self.name = (self.name or '').strip()
+        self.short_name = (self.short_name or '').strip().upper()
+
+        if not self.name:
+            raise ValidationError({
+                'name': 'Team name is required.'
+            })
+
+        if not self.short_name:
+            raise ValidationError({
+                'short_name': 'Team short name is required.'
+            })
 
 
 class Match(models.Model):
@@ -30,6 +91,24 @@ class Match(models.Model):
     team_a_code = models.CharField(max_length=10, blank=True, help_text="e.g. IND, RCB")
     team_b = models.CharField(max_length=100)
     team_b_code = models.CharField(max_length=10, blank=True, help_text="e.g. AUS, CSK")
+
+    team_a_ref = models.ForeignKey(
+        Team,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='matches_as_team_a',
+        db_column='team_a_new_id',
+    )
+
+    team_b_ref = models.ForeignKey(
+        Team,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='matches_as_team_b',
+        db_column='team_b_new_id',
+    )
 
     option_a = models.CharField(max_length=100, help_text="Toss option A")
     option_b = models.CharField(max_length=100, help_text="Toss option B")
@@ -135,3 +214,5 @@ class Bet(models.Model):
         if not self.potential_payout:
             self.potential_payout = self.stake * self.odds
         super().save(*args, **kwargs)
+
+        
